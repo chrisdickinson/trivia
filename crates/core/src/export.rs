@@ -50,6 +50,8 @@ pub struct ImportResult {
     pub created: usize,
     pub updated: usize,
     pub unchanged: usize,
+    /// `.md` files without trivia frontmatter, left alone.
+    pub skipped: Vec<std::path::PathBuf>,
 }
 
 fn slugify(s: &str) -> String {
@@ -282,19 +284,29 @@ impl MemoryStore {
 
         let mut result = ImportResult::default();
 
-        // Read all .md files
-        let mut entries: Vec<_> = std::fs::read_dir(dir)?
+        let mut paths: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
             .collect();
-        entries.sort_by_key(|e| e.path());
+        paths.sort();
 
-        for entry in &entries {
-            let path = entry.path();
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
             let raw = std::fs::read_to_string(&path)?;
+            match parse_frontmatter(&raw) {
+                Parsed::Memory(fm, content) => files.push((fm, content)),
+                Parsed::NotMemory => result.skipped.push(path),
+                Parsed::Malformed(e) => {
+                    return Err(anyhow!("invalid frontmatter in {}: {e}", path.display()));
+                }
+            }
+        }
 
-            let (fm, content) = parse_frontmatter(&raw)
-                .ok_or_else(|| anyhow!("invalid frontmatter in {}", path.display()))?;
+        // All-or-nothing: an error part-way leaves the database untouched.
+        let tx = self.conn().unchecked_transaction()?;
+
+        for (fm, content) in &files {
 
             // Check if this UUID already exists
             let existing: Option<(i64, String)> = self
@@ -308,7 +320,7 @@ impl MemoryStore {
 
             let memory_id: i64 = match existing {
                 Some((id, old_content)) => {
-                    if old_content == content {
+                    if &old_content == content {
                         result.unchanged += 1;
                     } else {
                         let tags_json = serde_json::to_string(&fm.tags)?;
@@ -443,11 +455,7 @@ impl MemoryStore {
         }
 
         // Recreate links from UUID references (second pass)
-        for entry in &entries {
-            let path = entry.path();
-            let raw = std::fs::read_to_string(&path)?;
-            let (fm, _) = parse_frontmatter(&raw).unwrap();
-
+        for (fm, _) in &files {
             for link in &fm.links {
                 let source_id: Option<i64> = self
                     .conn()
@@ -476,17 +484,35 @@ impl MemoryStore {
             }
         }
 
+        tx.commit()?;
         Ok(result)
     }
 }
 
-fn parse_frontmatter(raw: &str) -> Option<(Frontmatter, String)> {
-    let trimmed = raw.strip_prefix("---\n")?;
-    let end = trimmed.find("---\n")?;
-    let yaml_part = &trimmed[..end];
-    let body = trimmed[end + 4..].trim_start_matches('\n').to_string();
-    let fm: Frontmatter = serde_norway::from_str(yaml_part).ok()?;
-    Some((fm, body))
+enum Parsed {
+    Memory(Frontmatter, String),
+    /// No frontmatter, or frontmatter without a `uuid`: not a trivia memory.
+    NotMemory,
+    /// Has a `uuid` but does not parse: a damaged memory.
+    Malformed(String),
+}
+
+fn parse_frontmatter(raw: &str) -> Parsed {
+    let Some((yaml_part, body)) = raw
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.find("---\n").map(|end| (&rest[..end], &rest[end + 4..])))
+    else {
+        return Parsed::NotMemory;
+    };
+    let has_uuid = serde_norway::from_str::<serde_norway::Value>(yaml_part)
+        .is_ok_and(|v| v.get("uuid").is_some());
+    if !has_uuid {
+        return Parsed::NotMemory;
+    }
+    match serde_norway::from_str::<Frontmatter>(yaml_part) {
+        Ok(fm) => Parsed::Memory(fm, body.trim_start_matches('\n').to_string()),
+        Err(e) => Parsed::Malformed(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -669,9 +695,40 @@ mod tests {
     #[test]
     fn test_parse_frontmatter() {
         let raw = "---\nuuid: abc-123\nmnemonic: test\n---\n\nHello world";
-        let (fm, body) = parse_frontmatter(raw).unwrap();
+        let Parsed::Memory(fm, body) = parse_frontmatter(raw) else {
+            panic!("expected a memory");
+        };
         assert_eq!(fm.uuid, "abc-123");
         assert_eq!(fm.mnemonic, "test");
         assert_eq!(body, "Hello world");
+    }
+
+    #[test]
+    fn test_import_skips_non_memory_files() -> Result<()> {
+        let store = make_store_with_data()?;
+        let dir = TempDir::new()?;
+        store.export(dir.path(), None)?;
+        std::fs::write(dir.path().join("README.md"), "# Project memories\n")?;
+        std::fs::write(dir.path().join("jekyll.md"), "---\ntitle: x\n---\n\nbody")?;
+
+        let store2 = MemoryStore::in_memory()?;
+        let result = store2.import(dir.path(), &mut Embedder::new()?)?;
+        assert_eq!(result.created, 2);
+        assert_eq!(result.skipped.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_malformed_memory_is_atomic() -> Result<()> {
+        let store = make_store_with_data()?;
+        let dir = TempDir::new()?;
+        store.export(dir.path(), None)?;
+        // Sorts between the two good files; has a uuid, so it is a damaged memory.
+        std::fs::write(dir.path().join("b-broken.md"), "---\nuuid: 1234\ntags: nope\n---\n\nx")?;
+
+        let store2 = MemoryStore::in_memory()?;
+        assert!(store2.import(dir.path(), &mut Embedder::new()?).is_err());
+        assert!(store2.list_all_summaries()?.is_empty(), "nothing imported");
+        Ok(())
     }
 }

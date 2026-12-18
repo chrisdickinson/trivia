@@ -356,9 +356,12 @@ fn main() -> Result<()> {
         Command::Import { directory } => {
             let dir = std::path::Path::new(&directory);
             let result = store.import(dir, &mut embedder)?;
+            for path in &result.skipped {
+                eprintln!("Skipped (no trivia frontmatter): {}", path.display());
+            }
             eprintln!(
-                "Imported: {} created, {} updated, {} unchanged",
-                result.created, result.updated, result.unchanged
+                "Imported: {} created, {} updated, {} unchanged, {} skipped",
+                result.created, result.updated, result.unchanged, result.skipped.len()
             );
         }
         Command::Mcp => {
