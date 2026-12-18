@@ -529,8 +529,8 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                     .import(dir, &mut embedder)
                     .tool_context("import failed")?;
                 Ok(CallToolResult::text(format!(
-                    "Imported: {} created, {} updated, {} unchanged",
-                    result.created, result.updated, result.unchanged
+                    "Imported: {} created, {} updated, {} unchanged, {} skipped",
+                    result.created, result.updated, result.unchanged, result.skipped.len()
                 )))
             },
         )
