@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil, tz::Offset};
 use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
 use serde::{Deserialize, Serialize};
 use sqlite_vec::sqlite3_vec_init;
@@ -59,10 +59,10 @@ pub struct Memory {
     pub mnemonics: Vec<String>,
     pub distance: f64,
     pub score: f64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     pub recall_count: i64,
-    pub last_recalled_at: Option<DateTime<Utc>>,
+    pub last_recalled_at: Option<Timestamp>,
     pub useful_count: i64,
     pub not_useful_count: i64,
     pub links: Vec<MemoryLink>,
@@ -73,7 +73,7 @@ pub struct MemoryLink {
     pub source_mnemonic: String,
     pub target_mnemonic: String,
     pub link_type: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 pub struct MemoryStore {
@@ -1077,7 +1077,7 @@ impl MemoryStore {
             .map(|m| (m.mnemonic.clone(), 1.0 - m.distance))
             .collect();
         let lambda = (2.0_f64).ln() / self.scoring.half_life_days;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for mem in &mut memories {
             let similarity = 1.0 - mem.distance;
@@ -1735,17 +1735,22 @@ impl MemoryStore {
     }
 }
 
-/// Parse a SQLite datetime string ("YYYY-MM-DD HH:MM:SS") into a chrono DateTime<Utc>.
-fn parse_sqlite_datetime(s: &str) -> DateTime<Utc> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .map(|naive| naive.and_utc())
+const SQLITE_DATETIME: &str = "%Y-%m-%d %H:%M:%S";
+
+/// Parse a SQLite UTC datetime string ("YYYY-MM-DD HH:MM:SS"); the Unix epoch if malformed.
+pub(crate) fn parse_sqlite_datetime(s: &str) -> Timestamp {
+    civil::DateTime::strptime(SQLITE_DATETIME, s)
+        .and_then(|dt| Offset::UTC.to_timestamp(dt))
         .unwrap_or_default()
 }
 
-/// Return the number of days between two DateTimes.
-fn days_between(earlier: DateTime<Utc>, later: DateTime<Utc>) -> f64 {
-    let duration = later.signed_duration_since(earlier);
-    (duration.num_seconds() as f64 / 86400.0).max(0.0)
+/// Format a timestamp as a SQLite UTC datetime string.
+pub(crate) fn format_sqlite_datetime(ts: Timestamp) -> String {
+    ts.strftime(SQLITE_DATETIME).to_string()
+}
+
+fn days_between(earlier: Timestamp, later: Timestamp) -> f64 {
+    (later.duration_since(earlier).as_secs_f64() / 86400.0).max(0.0)
 }
 
 struct MemoryRow {
@@ -1814,6 +1819,14 @@ pub struct MergeCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_datetime_roundtrip_and_wire_format() {
+        let ts = parse_sqlite_datetime("2026-03-04 05:06:07");
+        assert_eq!(format_sqlite_datetime(ts), "2026-03-04 05:06:07");
+        assert_eq!(serde_json::to_string(&ts).unwrap(), "\"2026-03-04T05:06:07Z\"");
+        assert_eq!(parse_sqlite_datetime("garbage"), Timestamp::UNIX_EPOCH);
+    }
 
     #[test]
     fn test_memorize_and_recall() -> Result<()> {

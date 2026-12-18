@@ -22,7 +22,7 @@ dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 serde_norway = "0.9.42"
 toml = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 include_dir = "0.7"

@@ -1,11 +1,11 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rand::RngExt;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::store::MemoryStore;
+use crate::store::{MemoryStore, format_sqlite_datetime, parse_sqlite_datetime};
 
 // --- Data types ---
 
@@ -14,8 +14,8 @@ pub struct User {
     pub id: i64,
     pub username: String,
     pub acl: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,7 +27,7 @@ pub struct OAuthProvider {
     pub client_secret: String,
     pub enabled: bool,
     pub config: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +37,7 @@ pub struct UserIdentity {
     pub provider_id: i64,
     pub provider_username: String,
     pub provider_user_id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,7 +45,7 @@ pub struct OAuthClient {
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub client_name: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -55,21 +55,21 @@ pub struct OAuthCode {
     pub user_id: i64,
     pub code_challenge: String,
     pub redirect_uri: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
 pub struct TokenPair {
     pub access_token: String,
     pub refresh_token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
     pub user_id: i64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 // --- Helpers ---
@@ -92,12 +92,6 @@ pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     format!("{:x}", hasher.finalize())
-}
-
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .map(|ndt| ndt.and_utc())
-        .unwrap_or_default()
 }
 
 // --- MemoryStore auth methods ---
@@ -124,8 +118,8 @@ impl MemoryStore {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     acl: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
-                    updated_at: parse_dt(&row.get::<_, String>(4)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                 })
             })
             .ok();
@@ -142,8 +136,8 @@ impl MemoryStore {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     acl: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
-                    updated_at: parse_dt(&row.get::<_, String>(4)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                 })
             })
             .ok();
@@ -171,8 +165,8 @@ impl MemoryStore {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     acl: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
-                    updated_at: parse_dt(&row.get::<_, String>(4)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -218,7 +212,7 @@ impl MemoryStore {
                     client_secret: row.get(4)?,
                     enabled: row.get::<_, i64>(5)? != 0,
                     config: row.get(6)?,
-                    created_at: parse_dt(&row.get::<_, String>(7)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(7)?),
                 })
             })
             .ok();
@@ -240,7 +234,7 @@ impl MemoryStore {
                     client_secret: row.get(4)?,
                     enabled: row.get::<_, i64>(5)? != 0,
                     config: row.get(6)?,
-                    created_at: parse_dt(&row.get::<_, String>(7)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(7)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -288,8 +282,8 @@ impl MemoryStore {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     acl: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
-                    updated_at: parse_dt(&row.get::<_, String>(4)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                 })
             })
             .ok();
@@ -309,7 +303,7 @@ impl MemoryStore {
                     provider_id: row.get(2)?,
                     provider_username: row.get(3)?,
                     provider_user_id: row.get(4)?,
-                    created_at: parse_dt(&row.get::<_, String>(5)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(5)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -339,7 +333,7 @@ impl MemoryStore {
             client_id: client_id.clone(),
             redirect_uris: redirect_uris.to_vec(),
             client_name: client_name.map(String::from),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         Ok((client, Some(secret)))
     }
@@ -358,7 +352,7 @@ impl MemoryStore {
                     client_id: row.get(0)?,
                     redirect_uris,
                     client_name: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
                 })
             })
             .ok();
@@ -388,8 +382,8 @@ impl MemoryStore {
         redirect_uri: &str,
     ) -> Result<String> {
         let code = generate_random_string(48);
-        let expires_at = Utc::now() + Duration::minutes(10);
-        let expires_str = expires_at.format("%Y-%m-%d %H:%M:%S").to_string();
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(10);
+        let expires_str = format_sqlite_datetime(expires_at);
 
         self.conn().execute(
             "INSERT INTO oauth_codes (code, client_id, user_id, code_challenge, redirect_uri, expires_at)
@@ -413,7 +407,7 @@ impl MemoryStore {
                         user_id: row.get(2)?,
                         code_challenge: row.get(3)?,
                         redirect_uri: row.get(4)?,
-                        expires_at: parse_dt(&row.get::<_, String>(5)?),
+                        expires_at: parse_sqlite_datetime(&row.get::<_, String>(5)?),
                     },
                     row.get::<_, i64>(6)?,
                 ))
@@ -424,7 +418,7 @@ impl MemoryStore {
         if used != 0 {
             return Err(anyhow!("authorization code already used"));
         }
-        if auth_code.expires_at < Utc::now() {
+        if auth_code.expires_at < Timestamp::now() {
             return Err(anyhow!("authorization code expired"));
         }
 
@@ -443,8 +437,8 @@ impl MemoryStore {
         let refresh_token = generate_random_string(48);
         let access_hash = sha256_hex(&access_token);
         let refresh_hash = sha256_hex(&refresh_token);
-        let expires_at = Utc::now() + Duration::hours(24);
-        let expires_str = expires_at.format("%Y-%m-%d %H:%M:%S").to_string();
+        let expires_at = Timestamp::now() + SignedDuration::from_hours(24);
+        let expires_str = format_sqlite_datetime(expires_at);
 
         self.conn().execute(
             "INSERT INTO oauth_tokens (access_token_hash, refresh_token_hash, client_id, user_id, expires_at)
@@ -473,8 +467,8 @@ impl MemoryStore {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     acl: row.get(2)?,
-                    created_at: parse_dt(&row.get::<_, String>(3)?),
-                    updated_at: parse_dt(&row.get::<_, String>(4)?),
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                 })
             })
             .ok();
@@ -496,8 +490,8 @@ impl MemoryStore {
                         id: row.get(0)?,
                         username: row.get(1)?,
                         acl: row.get(2)?,
-                        created_at: parse_dt(&row.get::<_, String>(3)?),
-                        updated_at: parse_dt(&row.get::<_, String>(4)?),
+                        created_at: parse_sqlite_datetime(&row.get::<_, String>(3)?),
+                        updated_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
                     },
                     row.get::<_, String>(5)?,
                 ))
@@ -527,8 +521,8 @@ impl MemoryStore {
 
     pub fn create_session(&self, user_id: i64) -> Result<Session> {
         let session_id = generate_random_string(48);
-        let expires_at = Utc::now() + Duration::days(30);
-        let expires_str = expires_at.format("%Y-%m-%d %H:%M:%S").to_string();
+        let expires_at = Timestamp::now() + SignedDuration::from_hours(24 * 30);
+        let expires_str = format_sqlite_datetime(expires_at);
 
         self.conn().execute(
             "INSERT INTO sessions (session_id, user_id, expires_at) VALUES (?1, ?2, ?3)",
@@ -556,14 +550,14 @@ impl MemoryStore {
                     Session {
                         session_id: row.get(0)?,
                         user_id: row.get(1)?,
-                        expires_at: parse_dt(&row.get::<_, String>(2)?),
+                        expires_at: parse_sqlite_datetime(&row.get::<_, String>(2)?),
                     },
                     User {
                         id: row.get(3)?,
                         username: row.get(4)?,
                         acl: row.get(5)?,
-                        created_at: parse_dt(&row.get::<_, String>(6)?),
-                        updated_at: parse_dt(&row.get::<_, String>(7)?),
+                        created_at: parse_sqlite_datetime(&row.get::<_, String>(6)?),
+                        updated_at: parse_sqlite_datetime(&row.get::<_, String>(7)?),
                     },
                 ))
             })
