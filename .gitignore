@@ -3,3 +3,5 @@ target
 bin/
 node_modules/
 dist/
+evals/agent/bin/
+evals/agent/work/
