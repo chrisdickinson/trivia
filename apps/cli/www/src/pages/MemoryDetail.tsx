@@ -47,9 +47,27 @@ export function MemoryDetail() {
     },
   })
 
+  const retired = memory?.status === 'retired'
+
   const deleteMutation = useMutation({
-    mutationFn: () => api.deleteMemory(decodedMnemonic),
-    onSuccess: () => navigate('/'),
+    mutationFn: () => api.deleteMemory(decodedMnemonic, retired),
+    onSuccess: () => {
+      setShowDelete(false)
+      if (retired) {
+        navigate('/')
+      } else {
+        queryClient.invalidateQueries({ queryKey: ['memory', decodedMnemonic] })
+        queryClient.invalidateQueries({ queryKey: ['memories'] })
+      }
+    },
+  })
+
+  const restoreMutation = useMutation({
+    mutationFn: () => api.restoreMemory(decodedMnemonic),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['memory', decodedMnemonic] })
+      queryClient.invalidateQueries({ queryKey: ['memories'] })
+    },
   })
 
   const unlinkMutation = useMutation({
@@ -92,11 +110,37 @@ export function MemoryDetail() {
             <button onClick={() => setShowLink(true)} className="px-3 py-1 text-sm border rounded hover:bg-gray-50">
               Link
             </button>
+            {retired && (
+              <button
+                onClick={() => restoreMutation.mutate()}
+                disabled={restoreMutation.isPending}
+                className="px-3 py-1 text-sm border rounded hover:bg-gray-50 disabled:opacity-50"
+              >
+                Restore
+              </button>
+            )}
             <button onClick={() => setShowDelete(true)} className="px-3 py-1 text-sm border border-red-300 text-red-600 rounded hover:bg-red-50">
-              Delete
+              {retired ? 'Delete permanently' : 'Retire'}
             </button>
           </div>
         </div>
+
+        {retired && (
+          <p className="mb-4 text-sm text-gray-600 bg-gray-100 rounded px-3 py-2">
+            Retired: hidden from recall.
+            {memory.superseded_by && (
+              <>
+                {' '}Superseded by{' '}
+                <button
+                  className="font-mono text-blue-700 hover:underline"
+                  onClick={() => navigate(`/memory/${encodeURIComponent(memory.superseded_by!)}`)}
+                >
+                  {memory.superseded_by}
+                </button>.
+              </>
+            )}
+          </p>
+        )}
 
         {editing ? (
           <div className="space-y-3">
@@ -223,9 +267,11 @@ export function MemoryDetail() {
       {showDelete && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={() => setShowDelete(false)}>
           <div className="bg-white rounded-lg p-6 w-96" onClick={e => e.stopPropagation()}>
-            <h2 className="font-semibold mb-2">Delete memory?</h2>
+            <h2 className="font-semibold mb-2">{retired ? 'Delete permanently?' : 'Retire memory?'}</h2>
             <p className="text-sm text-gray-600 mb-4">
-              This will permanently delete <span className="font-mono">{decodedMnemonic}</span> and all its links.
+              {retired
+                ? <>This will permanently delete <span className="font-mono">{decodedMnemonic}</span> and all its links.</>
+                : <>Recall will stop returning <span className="font-mono">{decodedMnemonic}</span>. Its links and aliases are kept, and you can restore it.</>}
             </p>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setShowDelete(false)} className="px-3 py-1.5 text-sm border rounded hover:bg-gray-50">
@@ -236,7 +282,7 @@ export function MemoryDetail() {
                 disabled={deleteMutation.isPending}
                 className="px-3 py-1.5 text-sm bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-50"
               >
-                Delete
+                {retired ? 'Delete' : 'Retire'}
               </button>
             </div>
           </div>

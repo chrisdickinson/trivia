@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use trivia_core::{Embedder, MemoryStore, TriviaConfig};
+use trivia_core::{Embedder, ImportOptions, ListOptions, MemoryStore, Status, TriviaConfig};
 
 use trivia_cli::{acl, mcp, www};
 
@@ -51,6 +51,58 @@ enum Command {
         #[arg(long, short = 't', default_value = "related")]
         link_type: String,
     },
+    /// Remove a link between two memories
+    Unlink {
+        /// Mnemonic of the source memory
+        source: String,
+        /// Mnemonic of the target memory
+        target: String,
+        /// Type of link: related, supersedes, derived_from
+        #[arg(long, short = 't', default_value = "related")]
+        link_type: String,
+    },
+    /// Retire a memory: hidden from recall and list, links and aliases kept
+    Retire {
+        /// Mnemonic or short id
+        mnemonic: String,
+        /// Mnemonic or short id of the memory that replaces it
+        #[arg(long)]
+        superseded_by: Option<String>,
+    },
+    /// Restore a retired memory
+    Restore {
+        /// Mnemonic or short id
+        mnemonic: String,
+    },
+    /// Permanently delete retired memories that nothing links to
+    Gc {
+        /// Only those retired at least this many days ago
+        #[arg(long, default_value_t = 30)]
+        older_than: u32,
+    },
+    /// Browse memories: tag groups, or a page of one tag's memories
+    List {
+        /// Tag to list (includes tags below it); "*" for all; omit for groups
+        tag: Option<String>,
+        /// Cursor: last mnemonic of the previous page
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, short, default_value_t = 50)]
+        limit: usize,
+        /// Include retired memories
+        #[arg(long)]
+        retired: bool,
+    },
+    /// Print memories by short id or mnemonic
+    Get {
+        ids: Vec<String>,
+        /// Show a retired memory instead of its successor
+        #[arg(long)]
+        retired: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show all links for a memory
     Links {
         /// Mnemonic to show links for
@@ -86,6 +138,15 @@ enum Command {
     Import {
         /// Source directory
         directory: String,
+        /// Retire in-scope memories that have no file
+        #[arg(long)]
+        prune: bool,
+        /// Scope for --prune: memories with any of these tags (default: all)
+        #[arg(long, short)]
+        tag: Vec<String>,
+        /// Print the plan without changing anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Start MCP server (stdin/stdout JSON-RPC)
     Mcp,
@@ -97,6 +158,8 @@ enum Command {
     },
     /// List all unique tags with memory counts
     ListTags {
+        /// Only tags starting with this prefix
+        prefix: Option<String>,
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -260,9 +323,10 @@ fn main() -> Result<()> {
             } else {
                 for (i, mem) in memories.iter().enumerate() {
                     println!(
-                        "{}. [{}] (score: {:.4})",
+                        "{}. [{}] #{} (score: {:.4})",
                         i + 1,
                         mem.mnemonic,
+                        mem.id,
                         mem.score,
                     );
                     println!(
@@ -353,16 +417,87 @@ fn main() -> Result<()> {
             store.export(dir, tags)?;
             eprintln!("Exported to: {directory}");
         }
-        Command::Import { directory } => {
+        Command::Import { directory, prune, tag, dry_run } => {
             let dir = std::path::Path::new(&directory);
-            let result = store.import(dir, &mut embedder)?;
+            let opts = ImportOptions { prune, tags: tag, dry_run };
+            let result = store.import_with(dir, &mut embedder, &opts)?;
             for path in &result.skipped {
                 eprintln!("Skipped (no trivia frontmatter): {}", path.display());
             }
+            if dry_run {
+                for line in &result.plan {
+                    println!("{line}");
+                }
+            }
             eprintln!(
-                "Imported: {} created, {} updated, {} unchanged, {} skipped",
-                result.created, result.updated, result.unchanged, result.skipped.len()
+                "{}: {} created, {} updated, {} unchanged, {} retired, {} skipped",
+                if dry_run { "Would import" } else { "Imported" },
+                result.created, result.updated, result.unchanged, result.retired.len(), result.skipped.len()
             );
+        }
+        Command::Unlink { source, target, link_type } => {
+            store.unlink(&source, &target, &link_type)?;
+            println!("Unlinked: {} --[{}]--> {}", source, link_type, target);
+        }
+        Command::Retire { mnemonic, superseded_by } => {
+            store.retire(&mnemonic, superseded_by.as_deref())?;
+            eprintln!("Retired: {mnemonic}");
+        }
+        Command::Restore { mnemonic } => {
+            let title = store
+                .get_memory_by_mnemonic(&mnemonic)?
+                .ok_or_else(|| anyhow::anyhow!("memory not found: {mnemonic}"))?
+                .mnemonic;
+            store.restore(&mnemonic, &embedder.embed(&title)?)?;
+            eprintln!("Restored: {title}");
+        }
+        Command::Gc { older_than } => {
+            let purged = store.gc(older_than)?;
+            for title in &purged {
+                println!("{title}");
+            }
+            eprintln!("Purged {} retired memories.", purged.len());
+        }
+        Command::List { tag, after, limit, retired } => {
+            let opts = ListOptions {
+                tag: tag.as_deref(),
+                after: after.as_deref(),
+                limit,
+                include_retired: retired,
+            };
+            let page = store.list(&opts, &|_| true)?;
+            for g in &page.groups {
+                println!("{} ({} memories, {} subtags)", g.tag, g.memories, g.subtags);
+            }
+            for h in &page.items {
+                let mark = if h.status == Status::Retired { " (retired)" } else { "" };
+                println!("#{}\t{}\t[{}]{mark}", h.id, h.mnemonic, h.tags.join(", "));
+            }
+            if let Some(next) = page.next {
+                eprintln!("more: --after {}", serde_json::to_string(&next)?);
+            }
+        }
+        Command::Get { ids, retired, json } => {
+            let got = store.get(&ids, retired)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&got)?);
+            } else {
+                for g in &got {
+                    match &g.memory {
+                        None => println!("[{}] not found\n", g.key),
+                        Some(m) => {
+                            println!("[{}] #{}", m.mnemonic, m.id);
+                            if let Some(from) = &g.forwarded_from {
+                                println!("   (forwarded from retired [{from}])");
+                            }
+                            if !m.tags.is_empty() {
+                                println!("   tags: {}", m.tags.join(", "));
+                            }
+                            println!("\n{}\n", m.content);
+                        }
+                    }
+                }
+            }
         }
         Command::Mcp => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -381,8 +516,8 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(www::serve(store, embedder, &bind_addr, &base_path, config, acl))?;
         }
-        Command::ListTags { json } => {
-            let tags = store.list_tags()?;
+        Command::ListTags { prefix, json } => {
+            let tags = store.list_tags(prefix.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&tags)?);
             } else if tags.is_empty() {

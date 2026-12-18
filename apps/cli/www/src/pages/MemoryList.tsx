@@ -38,6 +38,8 @@ export function MemoryList() {
 
   const items: MemorySummary[] = search.length > 2
     ? (searchQuery.data ?? []).map(m => ({
+        id: m.id,
+        status: m.status,
         mnemonic: m.mnemonic,
         content: m.content,
         tags: m.tags,
@@ -128,7 +130,7 @@ export function MemoryList() {
             {items.map(m => (
               <tr
                 key={m.mnemonic}
-                className="border-b hover:bg-gray-100 cursor-pointer"
+                className={`border-b hover:bg-gray-100 cursor-pointer ${m.status === 'retired' ? 'opacity-50' : ''}`}
                 onClick={() => navigate(`/memory/${encodeURIComponent(m.mnemonic)}`)}
               >
                 <td className="py-2 px-1" onClick={e => { e.stopPropagation(); toggleSelect(m.mnemonic) }}>
@@ -139,7 +141,14 @@ export function MemoryList() {
                     className="rounded"
                   />
                 </td>
-                <td className="py-2 px-2 font-mono text-blue-700 whitespace-nowrap">{m.mnemonic}</td>
+                <td className="py-2 px-2 font-mono text-blue-700 whitespace-nowrap">
+                  {m.mnemonic}
+                  {m.status === 'retired' && (
+                    <span className="ml-2 text-xs text-gray-500 font-sans">
+                      retired{m.superseded_by ? ` → ${m.superseded_by}` : ''}
+                    </span>
+                  )}
+                </td>
                 <td className="py-2 px-2 max-w-md truncate">{m.content}</td>
                 <td className="py-2 px-2">
                   <div className="flex gap-1 flex-wrap">

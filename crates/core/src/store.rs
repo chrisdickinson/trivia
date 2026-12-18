@@ -1,18 +1,21 @@
 use anyhow::{Context, Result, anyhow};
 use jiff::{Timestamp, civil, tz::Offset};
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
+use rusqlite::{Connection, OptionalExtension, ffi::sqlite3_auto_extension, params};
 use serde::{Deserialize, Serialize};
 use sqlite_vec::sqlite3_vec_init;
 use std::path::Path;
 use std::sync::Once;
-use uuid::Uuid;
 use zerocopy::IntoBytes;
+
+use crate::changeset::{Op, Outcome, assign_sid, resolve};
 
 static VEC_INIT: Once = Once::new();
 
-const AUTO_LINK_THRESHOLD: f64 = 0.3;
-const AUTO_LINK_MAX_NEIGHBORS: usize = 5;
-const AUTO_MERGE_THRESHOLD: f64 = 0.15;
+pub(crate) const AUTO_LINK_THRESHOLD: f64 = 0.3;
+pub(crate) const AUTO_LINK_MAX_NEIGHBORS: usize = 5;
+pub(crate) const AUTO_MERGE_THRESHOLD: f64 = 0.15;
+/// Successor hops followed when forwarding a retired memory.
+const MAX_FORWARD_HOPS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct ScoringConfig {
@@ -50,8 +53,25 @@ fn register_sqlite_vec() {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Active,
+    Retired,
+}
+
+impl Status {
+    fn parse(s: &str) -> Self {
+        if s == "retired" { Status::Retired } else { Status::Active }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
+    /// Short stable id: a unique prefix of the uuid.
+    #[serde(default)]
+    pub id: String,
     pub mnemonic: String,
     pub content: String,
     pub tags: Vec<String>,
@@ -66,12 +86,21 @@ pub struct Memory {
     pub useful_count: i64,
     pub not_useful_count: i64,
     pub links: Vec<MemoryLink>,
+    #[serde(default)]
+    pub status: Status,
+    /// Title of the memory that superseded this one, when retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryLink {
     pub source_mnemonic: String,
     pub target_mnemonic: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub target_id: String,
     pub link_type: String,
     pub created_at: Timestamp,
 }
@@ -355,6 +384,21 @@ impl MemoryStore {
             }
         }
 
+        // --- Retirement and short ids ---
+        add_column("ALTER TABLE memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'retired'));")?;
+        add_column("ALTER TABLE memories ADD COLUMN retired_at TEXT;")?;
+        add_column("ALTER TABLE memories ADD COLUMN sid TEXT;")?;
+        let missing: Vec<i64> = self.conn.prepare("SELECT id FROM memories WHERE sid IS NULL ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in missing {
+            assign_sid(&self.conn, id)?;
+        }
+        self.conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_sid ON memories(sid);
+             CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);"
+        )?;
+
         // --- Auth tables migration ---
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS users (
@@ -425,15 +469,6 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Look up memory id by title (the stable display name).
-    fn memory_id_by_title(conn: &Connection, title: &str) -> Result<i64> {
-        conn.query_row(
-            "SELECT id FROM memories WHERE title = ?1",
-            params![title],
-            |row| row.get(0),
-        ).map_err(|_| anyhow!("memory not found: {}", title))
-    }
-
     /// Get all mnemonic texts for a memory.
     pub fn get_mnemonics_for_memory(conn: &Connection, memory_id: i64) -> Result<Vec<String>> {
         let mut stmt = conn.prepare(
@@ -445,52 +480,12 @@ impl MemoryStore {
     }
 
     pub fn add_mnemonic(&self, title: &str, text: &str, embedding: &[f32]) -> Result<()> {
-        let memory_id = Self::memory_id_by_title(&self.conn, title)?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO mnemonics (memory_id, text) VALUES (?1, ?2)",
-            params![memory_id, text],
-        )?;
-        let mnemonic_id: i64 = tx.query_row(
-            "SELECT id FROM mnemonics WHERE text = ?1",
-            params![text],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-            params![mnemonic_id, embedding.as_bytes()],
-        )?;
-        tx.commit()?;
+        self.apply(&[Op::AddAlias { target: title.into(), text: text.into(), embedding: embedding.to_vec() }])?;
         Ok(())
     }
 
     pub fn remove_mnemonic(&self, title: &str, text: &str) -> Result<()> {
-        let memory_id = Self::memory_id_by_title(&self.conn, title)?;
-        // Guard: cannot remove last mnemonic
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM mnemonics WHERE memory_id = ?1",
-            params![memory_id],
-            |row| row.get(0),
-        )?;
-        if count <= 1 {
-            return Err(anyhow!("cannot remove the last mnemonic"));
-        }
-        let mnemonic_id: Option<i64> = self.conn.query_row(
-            "SELECT id FROM mnemonics WHERE memory_id = ?1 AND text = ?2",
-            params![memory_id, text],
-            |row| row.get(0),
-        ).ok();
-        if let Some(mn_id) = mnemonic_id {
-            // vec0 doesn't support FK CASCADE, delete manually
-            self.conn.execute(
-                "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                params![mn_id],
-            )?;
-            self.conn.execute(
-                "DELETE FROM mnemonics WHERE id = ?1",
-                params![mn_id],
-            )?;
-        }
+        self.apply(&[Op::RemoveAlias { target: title.into(), text: text.into() }])?;
         Ok(())
     }
 
@@ -501,7 +496,7 @@ impl MemoryStore {
         tags: &[String],
         embedding: &[f32],
     ) -> Result<MemorizeResult> {
-        self.memorize_inner(mnemonic, content, tags, embedding, false)
+        self.memorize_with_options(mnemonic, content, tags, embedding, false)
     }
 
     /// Like `memorize`, but when `skip_merge` is true, suppresses auto-merge
@@ -514,314 +509,168 @@ impl MemoryStore {
         embedding: &[f32],
         skip_merge: bool,
     ) -> Result<MemorizeResult> {
-        self.memorize_inner(mnemonic, content, tags, embedding, skip_merge)
+        let op = Op::Memorize {
+            mnemonic: mnemonic.into(),
+            content: content.into(),
+            tags: tags.to_vec(),
+            embedding: embedding.to_vec(),
+            auto_merge: !skip_merge,
+        };
+        match self.apply(&[op])?.pop() {
+            Some(Outcome::Memorized(r)) => Ok(r),
+            _ => unreachable!("Memorize yields Memorized"),
+        }
     }
 
-    fn memorize_inner(
-        &self,
-        mnemonic: &str,
-        content: &str,
-        tags: &[String],
-        embedding: &[f32],
-        skip_merge: bool,
-    ) -> Result<MemorizeResult> {
-        let tags_json = serde_json::to_string(tags)?;
-
-        let tx = self.conn.unchecked_transaction()?;
-
-        // Look up existing mnemonic in mnemonics table first
-        let existing_via_mnemonic: Option<i64> = tx.query_row(
-            "SELECT memory_id FROM mnemonics WHERE text = ?1",
-            params![mnemonic],
-            |row| row.get(0),
-        ).ok();
-
-        let memory_id: i64 = if let Some(mid) = existing_via_mnemonic {
-            // Update existing memory's content/tags
-            tx.execute(
-                "UPDATE memories SET content = ?1, tags = ?2, updated_at = datetime('now') WHERE id = ?3",
-                params![content, tags_json, mid],
-            )?;
-            mid
-        } else {
-            // Create new memory with title = mnemonic
-            let new_uuid = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO memories (mnemonic, title, content, tags, uuid)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(mnemonic) DO UPDATE SET
-                    content = excluded.content,
-                    tags = excluded.tags,
-                    updated_at = datetime('now')",
-                params![mnemonic, mnemonic, content, tags_json, new_uuid],
-            )?;
-            let mid: i64 = tx.query_row(
-                "SELECT id FROM memories WHERE title = ?1",
-                params![mnemonic],
-                |row| row.get(0),
-            )?;
-            // Insert into mnemonics table
-            tx.execute(
-                "INSERT OR IGNORE INTO mnemonics (memory_id, text) VALUES (?1, ?2)",
-                params![mid, mnemonic],
-            )?;
-            mid
-        };
-
-        // Get the mnemonic row id for vector storage
-        let mnemonic_row_id: i64 = tx.query_row(
-            "SELECT id FROM mnemonics WHERE text = ?1",
-            params![mnemonic],
-            |row| row.get(0),
-        )?;
-
-        // Delete existing vector for this mnemonic, then insert new one
-        tx.execute(
-            "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-            params![mnemonic_row_id],
-        )?;
-        tx.execute(
-            "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-            params![mnemonic_row_id, embedding.as_bytes()],
-        )?;
-
-        // Also update legacy memory_vectors for backward compat
-        tx.execute(
-            "DELETE FROM memory_vectors WHERE memory_id = ?1",
-            params![memory_id],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
-            params![memory_id, embedding.as_bytes()],
-        )?;
-
-        // Find nearby memories via mnemonic_vectors, dedup by memory_id
-        let neighbors: Vec<(i64, i64, f64, String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT mn.memory_id, v.mnemonic_id, v.distance, m.title, m.tags
-                 FROM mnemonic_vectors v
-                 JOIN mnemonics mn ON mn.id = v.mnemonic_id
-                 JOIN memories m ON m.id = mn.memory_id
-                 WHERE v.embedding MATCH ?1
-                 AND v.k = ?2
-                 ORDER BY v.distance",
-            )?;
-            stmt.query_map(
-                params![embedding.as_bytes(), (AUTO_LINK_MAX_NEIGHBORS + 1) * 3],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-
-        // Dedup by memory_id, keep best (lowest) distance, exclude self
-        let mut seen = std::collections::HashSet::new();
-        let deduped: Vec<(i64, f64, String, String)> = neighbors
-            .into_iter()
-            .filter(|(mid, _, _, _, _)| *mid != memory_id && seen.insert(*mid))
-            .map(|(mid, _, dist, title, tags)| (mid, dist, title, tags))
-            .collect();
-
-        // When skip_merge is set (shared/ACL mode), suppress neighbor info and
-        // skip auto-merge to prevent probing via distance values.
-        let result_neighbors: Vec<MemorizeNeighbor> = if skip_merge {
-            Vec::new()
-        } else {
-            deduped
-                .iter()
-                .filter(|(_, dist, _, _)| *dist < AUTO_LINK_THRESHOLD)
-                .map(|(_, dist, title, tags_json)| {
-                    let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
-                    MemorizeNeighbor {
-                        mnemonic: title.clone(),
-                        distance: *dist,
-                        tags,
-                    }
-                })
-                .collect()
-        };
-
-        let merged_with = if skip_merge {
-            // Skip auto-merge, but still auto-link
-            for (neighbor_mid, dist, _, _) in &deduped {
-                if *dist < AUTO_LINK_THRESHOLD {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
-                         VALUES (?1, ?2, 'related')",
-                        params![memory_id, neighbor_mid],
-                    )?;
-                }
-            }
-            None
-        } else {
-            // Check for auto-merge candidate (closest neighbor below merge threshold)
-            let merge_candidate: Option<(i64, String, String, String)> = deduped
-                .iter()
-                .filter(|(_, dist, _, _)| *dist < AUTO_MERGE_THRESHOLD)
-                .next()
-                .map(|(mid, _, _, _)| {
-                    tx.query_row(
-                        "SELECT id, title, content, tags FROM memories WHERE id = ?1",
-                        params![mid],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                            ))
-                        },
-                    )
-                })
-                .transpose()?;
-
-            if let Some((old_id, ref old_title, old_content, old_tags_json)) = merge_candidate {
-                // Concatenate content: new + old
-                let merged_content = format!("{content}\n\n{old_content}");
-                // Union tags
-                let old_tags: Vec<String> =
-                    serde_json::from_str(&old_tags_json).unwrap_or_default();
-                let mut merged_tags: Vec<String> = tags.to_vec();
-                for t in old_tags {
-                    if !merged_tags.contains(&t) {
-                        merged_tags.push(t);
-                    }
-                }
-                let merged_tags_json = serde_json::to_string(&merged_tags)?;
-
-                // Update the new memory with merged content and tags
-                tx.execute(
-                    "UPDATE memories SET content = ?1, tags = ?2, updated_at = datetime('now') WHERE id = ?3",
-                    params![merged_content, merged_tags_json, memory_id],
-                )?;
-
-                // Transfer mnemonics from old to new
-                // First delete mnemonic_vectors for old memory's mnemonics
-                tx.execute(
-                    "DELETE FROM mnemonic_vectors WHERE mnemonic_id IN (SELECT id FROM mnemonics WHERE memory_id = ?1)",
-                    params![old_id],
-                )?;
-                // Transfer mnemonics rows
-                tx.execute(
-                    "UPDATE OR IGNORE mnemonics SET memory_id = ?1 WHERE memory_id = ?2",
-                    params![memory_id, old_id],
-                )?;
-                // Delete any orphaned mnemonics that conflicted
-                tx.execute(
-                    "DELETE FROM mnemonics WHERE memory_id = ?1",
-                    params![old_id],
-                )?;
-
-                // Transfer links from old to new
-                tx.execute(
-                    "UPDATE OR IGNORE memory_links SET source_id = ?1 WHERE source_id = ?2",
-                    params![memory_id, old_id],
-                )?;
-                tx.execute(
-                    "UPDATE OR IGNORE memory_links SET target_id = ?1 WHERE target_id = ?2",
-                    params![memory_id, old_id],
-                )?;
-                // Clean up any self-links created by transfer
-                tx.execute(
-                    "DELETE FROM memory_links WHERE source_id = target_id",
-                    [],
-                )?;
-
-                // Create supersedes link
-                tx.execute(
-                    "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, 'supersedes')",
-                    params![memory_id, old_id],
-                )?;
-
-                // Delete old memory_vectors
-                tx.execute(
-                    "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                    params![old_id],
-                )?;
-
-                // Delete old memory (CASCADE handles remaining)
-                tx.execute("DELETE FROM memories WHERE id = ?1", params![old_id])?;
-
-                Some(old_title.clone())
-            } else {
-                // No merge — just auto-link
-                for (neighbor_mid, dist, _, _) in &deduped {
-                    if *dist < AUTO_LINK_THRESHOLD {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
-                             VALUES (?1, ?2, 'related')",
-                            params![memory_id, neighbor_mid],
-                        )?;
-                    }
-                }
-                None
-            }
-        };
-
-        tx.commit()?;
-        Ok(MemorizeResult {
-            merged_with,
-            neighbors: result_neighbors,
-        })
-    }
-
-    pub fn link(
-        &self,
-        source_title: &str,
-        target_title: &str,
-        link_type: &str,
-    ) -> Result<()> {
-        let source_id = Self::memory_id_by_title(&self.conn, source_title)
-            .map_err(|_| anyhow!("source not found: {}", source_title))?;
-        let target_id = Self::memory_id_by_title(&self.conn, target_title)
-            .map_err(|_| anyhow!("target not found: {}", target_title))?;
-
-        self.conn.execute(
-            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
-             VALUES (?1, ?2, ?3)",
-            params![source_id, target_id, link_type],
-        )?;
-
+    pub fn link(&self, source: &str, target: &str, link_type: &str) -> Result<()> {
+        self.apply(&[Op::Link { source: source.into(), target: target.into(), link_type: link_type.into() }])?;
         Ok(())
     }
 
-    pub fn unlink(
-        &self,
-        source_title: &str,
-        target_title: &str,
-        link_type: &str,
-    ) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM memory_links
-             WHERE source_id = (SELECT id FROM memories WHERE title = ?1)
-             AND target_id = (SELECT id FROM memories WHERE title = ?2)
-             AND link_type = ?3",
-            params![source_title, target_title, link_type],
-        )?;
+    pub fn unlink(&self, source: &str, target: &str, link_type: &str) -> Result<()> {
+        self.apply(&[Op::Unlink { source: source.into(), target: target.into(), link_type: link_type.into() }])?;
         Ok(())
     }
 
-    pub fn get_links(&self, title: &str) -> Result<Vec<MemoryLink>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.title, t.title, ml.link_type, ml.created_at
+    /// Merge two memories: keep absorbs discard's content, tags, links, and mnemonics;
+    /// discard is retired as superseded by keep. `embedding` is of keep's title.
+    pub fn merge(&self, keep: &str, discard: &str, embedding: &[f32]) -> Result<()> {
+        self.apply(&[Op::Merge { keep: keep.into(), discard: discard.into(), embedding: embedding.to_vec() }])?;
+        Ok(())
+    }
+
+    /// Hide a memory from recall and list, optionally naming its replacement.
+    pub fn retire(&self, key: &str, superseded_by: Option<&str>) -> Result<()> {
+        self.apply(&[Op::Retire { target: key.into(), superseded_by: superseded_by.map(Into::into) }])?;
+        Ok(())
+    }
+
+    /// Undo `retire`. `embedding` is of the memory's title.
+    pub fn restore(&self, key: &str, embedding: &[f32]) -> Result<()> {
+        self.apply(&[Op::Restore { target: key.into(), embedding: embedding.to_vec() }])?;
+        Ok(())
+    }
+
+    pub fn get_links(&self, key: &str) -> Result<Vec<MemoryLink>> {
+        self.links_of(resolve(&self.conn, key)?)
+    }
+
+    fn links_of(&self, id: i64) -> Result<Vec<MemoryLink>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.title, t.title, s.sid, t.sid, ml.link_type, ml.created_at
              FROM memory_links ml
              JOIN memories s ON s.id = ml.source_id
              JOIN memories t ON t.id = ml.target_id
-             WHERE s.title = ?1 OR t.title = ?1",
+             WHERE ml.source_id = ?1 OR ml.target_id = ?1
+             ORDER BY ml.id",
         )?;
-
         let links = stmt
-            .query_map(params![title], |row| {
-                let created_at_str: String = row.get(3)?;
+            .query_map(params![id], |row| {
                 Ok(MemoryLink {
                     source_mnemonic: row.get(0)?,
                     target_mnemonic: row.get(1)?,
-                    link_type: row.get(2)?,
-                    created_at: parse_sqlite_datetime(&created_at_str),
+                    source_id: row.get(2)?,
+                    target_id: row.get(3)?,
+                    link_type: row.get(4)?,
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(5)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-
         Ok(links)
+    }
+
+    /// The most recent memory linked as superseding `id`.
+    fn successor(&self, id: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_id FROM memory_links WHERE target_id = ?1 AND link_type = 'supersedes'
+                 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Follow successors from a retired memory to the first active one, if any.
+    fn forward(&self, mut id: i64) -> Result<Option<i64>> {
+        for _ in 0..MAX_FORWARD_HOPS {
+            match self.successor(id)? {
+                Some(next) if self.status_of(next)? == Status::Active => return Ok(Some(next)),
+                Some(next) => id = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn status_of(&self, id: i64) -> Result<Status> {
+        let s: String = self.conn.query_row("SELECT status FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+        Ok(Status::parse(&s))
+    }
+
+    fn load_memory(&self, id: i64, distance: f64) -> Result<Memory> {
+        let mut mem = self.conn.query_row(
+            "SELECT sid, title, content, tags, created_at, updated_at, recall_count,
+                    last_recalled_at, useful_count, not_useful_count, status
+             FROM memories WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(Memory {
+                    id: row.get(0)?,
+                    mnemonic: row.get(1)?,
+                    content: row.get(2)?,
+                    tags: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+                    mnemonics: Vec::new(),
+                    distance,
+                    score: 0.0,
+                    created_at: parse_sqlite_datetime(&row.get::<_, String>(4)?),
+                    updated_at: parse_sqlite_datetime(&row.get::<_, String>(5)?),
+                    recall_count: row.get(6)?,
+                    last_recalled_at: row.get::<_, Option<String>>(7)?.as_deref().map(parse_sqlite_datetime),
+                    useful_count: row.get(8)?,
+                    not_useful_count: row.get(9)?,
+                    links: Vec::new(),
+                    status: Status::parse(&row.get::<_, String>(10)?),
+                    superseded_by: None,
+                })
+            },
+        )?;
+        mem.mnemonics = Self::get_mnemonics_for_memory(&self.conn, id)?;
+        mem.links = self.links_of(id)?;
+        if mem.status == Status::Retired {
+            mem.superseded_by = self.title_of(self.forward(id)?)?;
+        }
+        Ok(mem)
+    }
+
+    fn title_of(&self, id: Option<i64>) -> Result<Option<String>> {
+        id.map(|id| self.conn.query_row("SELECT title FROM memories WHERE id = ?1", params![id], |r| r.get(0)))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Nearest memories by any of their mnemonics: (memory id, best distance), closest first.
+    fn knn(&self, embedding: &[f32], k: usize, include_retired: bool) -> Result<Vec<(i64, f64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT mn.memory_id, v.distance, m.status
+             FROM mnemonic_vectors v
+             JOIN mnemonics mn ON mn.id = v.mnemonic_id
+             JOIN memories m ON m.id = mn.memory_id
+             WHERE v.embedding MATCH ?1 AND v.k = ?2
+             ORDER BY v.distance",
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let rows = stmt
+            .query_map(params![embedding.as_bytes(), k], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(id, _, status)| (include_retired || status == "active") && seen.insert(*id))
+            .map(|(id, d, _)| (id, d))
+            .collect();
+        Ok(rows)
     }
 
     pub fn find_nearest(
@@ -830,143 +679,17 @@ impl MemoryStore {
         threshold: f64,
         exclude_title: &str,
     ) -> Result<Vec<(String, f64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT m.title, v.distance
-             FROM mnemonic_vectors v
-             JOIN mnemonics mn ON mn.id = v.mnemonic_id
-             JOIN memories m ON m.id = mn.memory_id
-             WHERE v.embedding MATCH ?1
-             AND v.k = ?2
-             ORDER BY v.distance",
-        )?;
-
-        let mut seen = std::collections::HashSet::new();
-        let results: Vec<(String, f64)> = stmt
-            .query_map(
-                params![embedding.as_bytes(), (AUTO_LINK_MAX_NEIGHBORS + 1) * 3],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(title, distance)| title != exclude_title && *distance < threshold && seen.insert(title.clone()))
-            .collect();
-
-        Ok(results)
-    }
-
-    /// Merge two memories: keep absorbs discard's content, tags, links, and mnemonics.
-    /// The embedding should be the re-embedded mnemonic of `keep`.
-    pub fn merge(&self, keep: &str, discard: &str, embedding: &[f32]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-
-        let (keep_id, keep_content, keep_tags_json): (i64, String, String) = tx
-            .query_row(
-                "SELECT id, content, tags FROM memories WHERE title = ?1",
-                params![keep],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|_| anyhow!("memory not found: {}", keep))?;
-
-        let (discard_id, discard_content, discard_tags_json): (i64, String, String) = tx
-            .query_row(
-                "SELECT id, content, tags FROM memories WHERE title = ?1",
-                params![discard],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|_| anyhow!("memory not found: {}", discard))?;
-
-        // Concatenate content
-        let merged_content = format!("{keep_content}\n\n{discard_content}");
-
-        // Union tags
-        let keep_tags: Vec<String> = serde_json::from_str(&keep_tags_json).unwrap_or_default();
-        let discard_tags: Vec<String> =
-            serde_json::from_str(&discard_tags_json).unwrap_or_default();
-        let mut merged_tags = keep_tags;
-        for t in discard_tags {
-            if !merged_tags.contains(&t) {
-                merged_tags.push(t);
+        let mut out = Vec::new();
+        for (id, distance) in self.knn(embedding, (AUTO_LINK_MAX_NEIGHBORS + 1) * 3, false)? {
+            let title: String = self.conn.query_row("SELECT title FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+            if title != exclude_title && distance < threshold {
+                out.push((title, distance));
             }
         }
-        let merged_tags_json = serde_json::to_string(&merged_tags)?;
-
-        // Update keep with merged content/tags
-        tx.execute(
-            "UPDATE memories SET content = ?1, tags = ?2, updated_at = datetime('now') WHERE id = ?3",
-            params![merged_content, merged_tags_json, keep_id],
-        )?;
-
-        // Re-embed keep's primary mnemonic
-        let keep_primary_mn_id: Option<i64> = tx.query_row(
-            "SELECT id FROM mnemonics WHERE text = ?1",
-            params![keep],
-            |row| row.get(0),
-        ).ok();
-        if let Some(mn_id) = keep_primary_mn_id {
-            tx.execute(
-                "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                params![mn_id],
-            )?;
-            tx.execute(
-                "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-                params![mn_id, embedding.as_bytes()],
-            )?;
-        }
-
-        // Update legacy memory_vectors
-        tx.execute(
-            "DELETE FROM memory_vectors WHERE memory_id = ?1",
-            params![keep_id],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
-            params![keep_id, embedding.as_bytes()],
-        )?;
-
-        // Transfer mnemonics from discard to keep (vectors stay valid, keyed by mnemonic_id)
-        tx.execute(
-            "UPDATE OR IGNORE mnemonics SET memory_id = ?1 WHERE memory_id = ?2",
-            params![keep_id, discard_id],
-        )?;
-        // Delete any orphaned mnemonics that conflicted (shouldn't happen, but safe)
-        tx.execute(
-            "DELETE FROM mnemonics WHERE memory_id = ?1",
-            params![discard_id],
-        )?;
-
-        // Transfer links from discard to keep
-        tx.execute(
-            "UPDATE OR IGNORE memory_links SET source_id = ?1 WHERE source_id = ?2",
-            params![keep_id, discard_id],
-        )?;
-        tx.execute(
-            "UPDATE OR IGNORE memory_links SET target_id = ?1 WHERE target_id = ?2",
-            params![keep_id, discard_id],
-        )?;
-        tx.execute(
-            "DELETE FROM memory_links WHERE source_id = target_id",
-            [],
-        )?;
-
-        // Create supersedes link
-        tx.execute(
-            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, 'supersedes')",
-            params![keep_id, discard_id],
-        )?;
-
-        // Delete discard's legacy memory_vectors
-        tx.execute(
-            "DELETE FROM memory_vectors WHERE memory_id = ?1",
-            params![discard_id],
-        )?;
-
-        // Delete discard memory
-        tx.execute("DELETE FROM memories WHERE id = ?1", params![discard_id])?;
-
-        tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
+    /// Active memories ranked by composite score. Retired ones are left out.
     pub fn recall(
         &self,
         query_embedding: &[f32],
@@ -975,164 +698,77 @@ impl MemoryStore {
         fts_query: Option<&str>,
         exclude_tags: Option<&[String]>,
     ) -> Result<Vec<Memory>> {
-        // Overfetch 5x for composite scoring reranking (extra to compensate for dedup)
+        let opts = RecallOptions { limit, tags, fts_query, exclude_tags, include_retired: false };
+        Ok(self.recall_with(query_embedding, &opts)?.memories)
+    }
+
+    pub fn recall_with(&self, query_embedding: &[f32], opts: &RecallOptions) -> Result<Recalled> {
+        let limit = opts.limit;
+        // Overfetch for reranking, dedup, tag filtering and retired memories.
         let base_fetch = limit * 5;
-        let fetch_limit = match tags {
-            Some(_) => base_fetch * 4,
-            None => base_fetch,
-        };
+        let fetch_limit = if opts.tags.is_some() { base_fetch * 4 } else { base_fetch };
 
-        let query = "SELECT mn.memory_id, m.title, m.content, m.tags, v.distance, m.created_at, m.updated_at, m.recall_count, m.last_recalled_at, m.useful_count, m.not_useful_count
-             FROM mnemonic_vectors v
-             JOIN mnemonics mn ON mn.id = v.mnemonic_id
-             JOIN memories m ON m.id = mn.memory_id
-             WHERE v.embedding MATCH ?1
-             AND v.k = ?2
-             ORDER BY v.distance";
-
-        let mut stmt = self.conn.prepare(query)?;
-
-        let rows = stmt
-            .query_map(params![query_embedding.as_bytes(), fetch_limit], |row| {
-                Ok(MemoryRow {
-                    memory_id: row.get(0)?,
-                    mnemonic: row.get(1)?,
-                    content: row.get(2)?,
-                    tags_json: row.get(3)?,
-                    distance: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
-                    recall_count: row.get(7)?,
-                    last_recalled_at: row.get(8)?,
-                    useful_count: row.get(9)?,
-                    not_useful_count: row.get(10)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        // Deduplicate by memory_id, keep best (lowest) distance per memory
-        let mut seen = std::collections::HashSet::new();
-        let deduped: Vec<MemoryRow> = rows.into_iter()
-            .filter(|row| seen.insert(row.memory_id))
-            .collect();
-
-        // Build FTS match set if query provided (now uses title column)
-        let fts_matches: std::collections::HashSet<String> = match fts_query {
+        // Build FTS match set if query provided
+        let fts_matches: std::collections::HashSet<i64> = match opts.fts_query {
             Some(q) if !q.is_empty() => {
                 let escaped = q.replace('"', "\"\"");
-                let fts_sql = "SELECT m.title FROM memory_fts
-                     JOIN memories m ON m.id = memory_fts.rowid
-                     WHERE memory_fts MATCH ?1";
-                let mut fts_stmt = self.conn.prepare(fts_sql)?;
+                let mut fts_stmt = self.conn.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?1")?;
                 fts_stmt
-                    .query_map(params![format!("\"{}\"", escaped)], |row| {
-                        row.get::<_, String>(0)
-                    })?
+                    .query_map(params![format!("\"{}\"", escaped)], |row| row.get::<_, i64>(0))?
                     .filter_map(|r| r.ok())
                     .collect()
             }
             _ => std::collections::HashSet::new(),
         };
 
-        let mut memories: Vec<Memory> = deduped
-            .into_iter()
-            .map(|row| {
-                let row_tags: Vec<String> =
-                    serde_json::from_str(&row.tags_json).unwrap_or_default();
-                let mnemonics = Self::get_mnemonics_for_memory(&self.conn, row.memory_id).unwrap_or_default();
-                Memory {
-                    mnemonic: row.mnemonic,
-                    content: row.content,
-                    tags: row_tags,
-                    mnemonics,
-                    distance: row.distance,
-                    score: 0.0,
-                    created_at: parse_sqlite_datetime(&row.created_at),
-                    updated_at: parse_sqlite_datetime(&row.updated_at),
-                    recall_count: row.recall_count,
-                    last_recalled_at: row.last_recalled_at.as_deref().map(parse_sqlite_datetime),
-                    useful_count: row.useful_count,
-                    not_useful_count: row.not_useful_count,
-                    links: Vec::new(),
-                }
-            })
-            .filter(|mem| match tags {
-                Some(filter_tags) => filter_tags.iter().any(|t| mem.tags.contains(t)),
-                None => true,
-            })
-            .filter(|mem| match exclude_tags {
-                Some(excl) => !excl.iter().any(|t| mem.tags.contains(t)),
-                None => true,
-            })
-            .collect();
-
-        // Populate links for each candidate
-        for mem in &mut memories {
-            mem.links = self.get_links(&mem.mnemonic)?;
+        let mut candidates: Vec<(i64, Memory)> = Vec::new();
+        for (id, distance) in self.knn(query_embedding, fetch_limit, true)? {
+            let mem = self.load_memory(id, distance)?;
+            let tag_ok = opts.tags.is_none_or(|f| f.iter().any(|t| mem.tags.contains(t)));
+            let excluded = opts.exclude_tags.is_some_and(|ex| ex.iter().any(|t| mem.tags.contains(t)));
+            if tag_ok && !excluded {
+                candidates.push((id, mem));
+            }
         }
 
-        // Compute composite scores
-        let similarity_map: std::collections::HashMap<String, f64> = memories
+        let similarity_map: std::collections::HashMap<String, f64> = candidates
             .iter()
-            .map(|m| (m.mnemonic.clone(), 1.0 - m.distance))
+            .map(|(_, m)| (m.mnemonic.clone(), 1.0 - m.distance))
             .collect();
         let lambda = (2.0_f64).ln() / self.scoring.half_life_days;
         let now = Timestamp::now();
 
-        for mem in &mut memories {
+        for (id, mem) in &mut candidates {
             let similarity = 1.0 - mem.distance;
-
-            let recency = match mem.last_recalled_at {
-                Some(ts) => {
-                    let days = days_between(ts, now);
-                    (-lambda * days).exp()
-                }
-                None => 0.0,
-            };
-
+            let recency = mem
+                .last_recalled_at
+                .map_or(0.0, |ts| (-lambda * days_between(ts, now)).exp());
             let frequency = (1.0 + mem.recall_count as f64).ln();
-
             let link_boost: f64 = mem
                 .links
                 .iter()
                 .filter_map(|l| {
-                    let other = if l.source_mnemonic == mem.mnemonic {
-                        &l.target_mnemonic
-                    } else {
-                        &l.source_mnemonic
-                    };
+                    let other = if l.source_mnemonic == mem.mnemonic { &l.target_mnemonic } else { &l.source_mnemonic };
                     similarity_map.get(other).copied()
                 })
                 .take(3)
                 .sum();
-
             let rating_signal = {
                 let total = (mem.useful_count + mem.not_useful_count) as f64;
                 if total > 0.0 {
                     let ratio = (mem.useful_count - mem.not_useful_count) as f64 / total;
-                    let confidence = total.sqrt() / (total.sqrt() + 1.0);
-                    ratio * confidence
+                    ratio * total.sqrt() / (total.sqrt() + 1.0)
                 } else {
                     0.0
                 }
             };
-
-            let tag_boost = if !self.scoring.boost_tags.is_empty() {
-                let matches = mem
-                    .tags
-                    .iter()
-                    .filter(|t| self.scoring.boost_tags.contains(t))
-                    .count();
-                (matches as f64) / (self.scoring.boost_tags.len() as f64)
-            } else {
+            let tag_boost = if self.scoring.boost_tags.is_empty() {
                 0.0
-            };
-
-            let fts_boost = if fts_matches.contains(&mem.mnemonic) {
-                1.0
             } else {
-                0.0
+                let matches = mem.tags.iter().filter(|t| self.scoring.boost_tags.contains(t)).count();
+                matches as f64 / self.scoring.boost_tags.len() as f64
             };
+            let fts_boost = if fts_matches.contains(id) { 1.0 } else { 0.0 };
 
             mem.score = self.scoring.similarity_weight * similarity
                 + self.scoring.recency_weight * recency
@@ -1142,67 +778,152 @@ impl MemoryStore {
                 + self.scoring.tag_boost_weight * tag_boost
                 + self.scoring.fts_weight * fts_boost;
         }
+        candidates.sort_by(|(_, a), (_, b)| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Sort by score descending, take limit
-        memories.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        memories.truncate(limit);
+        // Retired memories that would have ranked become stubs pointing at their successor.
+        let mut memories = Vec::new();
+        let mut superseded = Vec::new();
+        for (_, mem) in candidates {
+            if memories.len() == limit {
+                break;
+            }
+            if mem.status == Status::Retired && !opts.include_retired {
+                if let Some(successor) = mem.superseded_by.clone() {
+                    superseded.push(Superseded { mnemonic: mem.mnemonic, id: mem.id, successor });
+                }
+                continue;
+            }
+            memories.push(mem);
+        }
+        superseded.retain(|s| !memories.iter().any(|m| m.mnemonic == s.successor));
+        superseded.dedup_by(|a, b| a.successor == b.successor);
 
-        // Update recall stats for all returned memories (by title)
-        let titles: Vec<&str> = memories.iter().map(|m| m.mnemonic.as_str()).collect();
-        if !titles.is_empty() {
-            let placeholders: Vec<String> =
-                (1..=titles.len()).map(|i| format!("?{i}")).collect();
-            let sql = format!(
-                "UPDATE memories SET recall_count = recall_count + 1, last_recalled_at = datetime('now') WHERE title IN ({})",
-                placeholders.join(", ")
-            );
-            let params: Vec<&dyn rusqlite::types::ToSql> = titles
-                .iter()
-                .map(|m| m as &dyn rusqlite::types::ToSql)
-                .collect();
-            self.conn.execute(&sql, params.as_slice())?;
+        // Update recall stats for all returned memories
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE memories SET recall_count = recall_count + 1, last_recalled_at = datetime('now') WHERE sid = ?1",
+        )?;
+        for m in &memories {
+            stmt.execute(params![m.id])?;
         }
 
-        Ok(memories)
+        Ok(Recalled { memories, superseded })
     }
 
-    pub fn list_all_summaries(&self) -> Result<Vec<MemorySummary>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, content, tags, recall_count, useful_count, not_useful_count
-             FROM memories
-             ORDER BY recall_count DESC, updated_at DESC",
-        )?;
+    /// Fetch memories by title, alias or short id. A retired memory forwards to
+    /// its active successor unless `include_retired`.
+    pub fn get(&self, keys: &[String], include_retired: bool) -> Result<Vec<Got>> {
+        keys.iter()
+            .map(|key| {
+                let Ok(id) = resolve(&self.conn, key) else {
+                    return Ok(Got { key: key.clone(), memory: None, forwarded_from: None });
+                };
+                let mem = self.load_memory(id, 0.0)?;
+                if mem.status == Status::Retired
+                    && !include_retired
+                    && let Some(next) = self.forward(id)?
+                {
+                    return Ok(Got {
+                        key: key.clone(),
+                        memory: Some(self.load_memory(next, 0.0)?),
+                        forwarded_from: Some(mem.mnemonic),
+                    });
+                }
+                Ok(Got { key: key.clone(), memory: Some(mem), forwarded_from: None })
+            })
+            .collect()
+    }
 
-        let results = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
+    /// Browse without search. With no tag, returns tag groups only; with a tag,
+    /// a page of headlines for memories carrying it or any tag below it
+    /// (`tag/…`, `tag:…`), plus its sub-groups. Tag `*` pages every memory.
+    /// `visible` filters by a memory's tags.
+    pub fn list(&self, opts: &ListOptions, visible: &dyn Fn(&[String]) -> bool) -> Result<ListPage> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sid, title, tags, updated_at, length(content), status FROM memories
+             WHERE ?1 OR status = 'active' ORDER BY title",
+        )?;
+        let rows: Vec<Headline> = stmt
+            .query_map(params![opts.include_retired], |r| {
+                Ok(Headline {
+                    id: r.get(0)?,
+                    mnemonic: r.get(1)?,
+                    tags: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    updated_at: parse_sqlite_datetime(&r.get::<_, String>(3)?),
+                    chars: r.get(4)?,
+                    status: Status::parse(&r.get::<_, String>(5)?),
+                })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
-            .map(|(id, title, content, tags_json, recall_count, useful_count, not_useful_count)| {
-                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                let mnemonics = Self::get_mnemonics_for_memory(&self.conn, id).unwrap_or_default();
-                MemorySummary {
-                    mnemonic: title,
-                    content,
-                    tags,
-                    mnemonics,
-                    recall_count,
-                    useful_count,
-                    not_useful_count,
-                }
-            })
+            .filter(|h| visible(&h.tags))
             .collect();
 
-        Ok(results)
+        let mut page = ListPage { total: rows.len(), ..Default::default() };
+        let Some(tag) = opts.tag else {
+            page.untagged = rows.iter().filter(|h| h.tags.is_empty()).count();
+            page.groups = group_tags(&rows, None);
+            return Ok(page);
+        };
+
+        let matching: Vec<Headline> = if tag == "*" {
+            rows
+        } else {
+            page.groups = group_tags(&rows, Some(tag));
+            rows.into_iter().filter(|h| h.tags.iter().any(|t| tag_within(t, tag))).collect()
+        };
+        page.total = matching.len();
+        let start = opts.after.map_or(0, |after| matching.partition_point(|h| h.mnemonic.as_str() <= after));
+        page.items = matching.into_iter().skip(start).take(opts.limit + 1).collect();
+        if page.items.len() > opts.limit {
+            page.items.truncate(opts.limit);
+            page.next = page.items.last().map(|h| h.mnemonic.clone());
+        }
+        page.start = start;
+        Ok(page)
+    }
+
+    /// Permanently delete retired memories retired at least `older_than_days`
+    /// ago that nothing links to. Returns their titles.
+    pub fn gc(&self, older_than_days: u32) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let doomed: Vec<(i64, String)> = tx
+            .prepare(
+                "SELECT id, title FROM memories m
+                 WHERE status = 'retired' AND retired_at <= datetime('now', ?1)
+                 AND NOT EXISTS (SELECT 1 FROM memory_links l WHERE l.target_id = m.id)",
+            )?
+            .query_map(params![format!("-{older_than_days} days")], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (id, _) in &doomed {
+            purge(&tx, *id)?;
+        }
+        tx.commit()?;
+        Ok(doomed.into_iter().map(|(_, t)| t).collect())
+    }
+
+    pub fn list_all_summaries(&self) -> Result<Vec<MemorySummary>> {
+        let ids: Vec<i64> = self
+            .conn
+            .prepare("SELECT id FROM memories ORDER BY recall_count DESC, updated_at DESC")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        ids.into_iter()
+            .map(|id| {
+                let m = self.load_memory(id, 0.0)?;
+                Ok(MemorySummary {
+                    id: m.id,
+                    mnemonic: m.mnemonic,
+                    content: m.content,
+                    tags: m.tags,
+                    mnemonics: m.mnemonics,
+                    recall_count: m.recall_count,
+                    useful_count: m.useful_count,
+                    not_useful_count: m.not_useful_count,
+                    status: m.status,
+                    superseded_by: m.superseded_by,
+                })
+            })
+            .collect()
     }
 
     pub fn find_merge_candidates(
@@ -1213,94 +934,30 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<MergeCandidate>> {
         let fetch = (limit + exclude.len() + 1) * 3; // extra for dedup
-        let mut stmt = self.conn.prepare(
-            "SELECT mn.memory_id, m.title, m.content, m.tags, v.distance, m.recall_count
-             FROM mnemonic_vectors v
-             JOIN mnemonics mn ON mn.id = v.mnemonic_id
-             JOIN memories m ON m.id = mn.memory_id
-             WHERE v.embedding MATCH ?1
-             AND v.k = ?2
-             ORDER BY v.distance",
-        )?;
-
-        let mut seen = std::collections::HashSet::new();
-        let results = stmt
-            .query_map(params![embedding.as_bytes(), fetch], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(mid, title, _, _, distance, _)| {
-                !exclude.contains(title) && *distance < threshold && seen.insert(*mid)
-            })
-            .take(limit)
-            .map(|(_, title, content, tags_json, distance, recall_count)| {
-                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                MergeCandidate {
-                    mnemonic: title,
-                    content,
-                    tags,
+        let mut out = Vec::new();
+        for (id, distance) in self.knn(embedding, fetch, false)? {
+            if out.len() == limit || distance >= threshold {
+                break;
+            }
+            let m = self.load_memory(id, distance)?;
+            if !exclude.contains(&m.mnemonic) {
+                out.push(MergeCandidate {
+                    mnemonic: m.mnemonic,
+                    content: m.content,
+                    tags: m.tags,
                     distance,
-                    recall_count,
-                }
-            })
-            .collect();
-
-        Ok(results)
+                    recall_count: m.recall_count,
+                });
+            }
+        }
+        Ok(out)
     }
 
-    pub fn get_memory_by_mnemonic(&self, title: &str) -> Result<Option<Memory>> {
-        let row = self.conn.query_row(
-            "SELECT m.id, m.title, m.content, m.tags, m.created_at, m.updated_at, m.recall_count, m.last_recalled_at, m.useful_count, m.not_useful_count
-             FROM memories m
-             WHERE m.title = ?1",
-            params![title],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, i64>(9)?,
-                ))
-            },
-        );
-
-        match row {
-            Ok((id, title, content, tags_json, created_at, updated_at, recall_count, last_recalled_at, useful_count, not_useful_count)) => {
-                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                let mnemonics = Self::get_mnemonics_for_memory(&self.conn, id)?;
-                let links = self.get_links(&title)?;
-                Ok(Some(Memory {
-                    mnemonic: title,
-                    content,
-                    tags,
-                    mnemonics,
-                    distance: 0.0,
-                    score: 0.0,
-                    created_at: parse_sqlite_datetime(&created_at),
-                    updated_at: parse_sqlite_datetime(&updated_at),
-                    recall_count,
-                    last_recalled_at: last_recalled_at.as_deref().map(parse_sqlite_datetime),
-                    useful_count,
-                    not_useful_count,
-                    links,
-                }))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
+    /// Exact lookup by title, alias or short id, without forwarding.
+    pub fn get_memory_by_mnemonic(&self, key: &str) -> Result<Option<Memory>> {
+        match resolve(&self.conn, key) {
+            Ok(id) => Ok(Some(self.load_memory(id, 0.0)?)),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1344,135 +1001,33 @@ impl MemoryStore {
         Ok(not_found)
     }
 
+    /// Replace content and tags, renaming first if `new_title` differs.
     pub fn update_memory(
         &self,
         title: &str,
+        new_title: &str,
         content: &str,
         tags: &[String],
         embedding: &[f32],
     ) -> Result<()> {
-        let tags_json = serde_json::to_string(tags)?;
-        let tx = self.conn.unchecked_transaction()?;
-
-        let memory_id: i64 = tx
-            .query_row(
-                "SELECT id FROM memories WHERE title = ?1",
-                params![title],
-                |row| row.get(0),
-            )
-            .map_err(|_| anyhow!("memory not found: {}", title))?;
-
-        tx.execute(
-            "UPDATE memories SET content = ?1, tags = ?2, updated_at = datetime('now') WHERE id = ?3",
-            params![content, tags_json, memory_id],
-        )?;
-
-        // Update primary mnemonic vector (the one matching title)
-        let primary_mn_id: Option<i64> = tx.query_row(
-            "SELECT id FROM mnemonics WHERE text = ?1",
-            params![title],
-            |row| row.get(0),
-        ).ok();
-        if let Some(mn_id) = primary_mn_id {
-            tx.execute(
-                "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                params![mn_id],
-            )?;
-            tx.execute(
-                "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-                params![mn_id, embedding.as_bytes()],
-            )?;
-        }
-
-        // Also update legacy memory_vectors
-        tx.execute(
-            "DELETE FROM memory_vectors WHERE memory_id = ?1",
-            params![memory_id],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
-            params![memory_id, embedding.as_bytes()],
-        )?;
-
-        tx.commit()?;
+        self.apply(&[
+            Op::Rename { target: title.into(), new_title: new_title.into(), embedding: embedding.to_vec() },
+            Op::SetContent { target: new_title.into(), content: content.into() },
+            Op::SetTags { target: new_title.into(), tags: tags.to_vec() },
+        ])?;
         Ok(())
     }
 
-    pub fn rename_memory(
-        &self,
-        old_title: &str,
-        new_title: &str,
-        embedding: &[f32],
-    ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-
-        let memory_id: i64 = tx
-            .query_row(
-                "SELECT id FROM memories WHERE title = ?1",
-                params![old_title],
-                |row| row.get(0),
-            )
-            .map_err(|_| anyhow!("memory not found: {}", old_title))?;
-
-        // Check for conflict
-        let conflict: bool = tx
-            .query_row(
-                "SELECT COUNT(*) FROM memories WHERE title = ?1 AND id != ?2",
-                params![new_title, memory_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|c| c > 0)?;
-
-        if conflict {
-            return Err(anyhow!(
-                "title already exists: {}",
-                new_title
-            ));
-        }
-
-        // Update title + keep mnemonic synced
-        tx.execute(
-            "UPDATE memories SET title = ?1, mnemonic = ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![new_title, memory_id],
-        )?;
-
-        // Rename primary mnemonic in mnemonics table
-        tx.execute(
-            "UPDATE mnemonics SET text = ?1 WHERE memory_id = ?2 AND text = ?3",
-            params![new_title, memory_id, old_title],
-        )?;
-
-        // Re-embed the primary mnemonic
-        let primary_mn_id: Option<i64> = tx.query_row(
-            "SELECT id FROM mnemonics WHERE text = ?1",
-            params![new_title],
-            |row| row.get(0),
-        ).ok();
-        if let Some(mn_id) = primary_mn_id {
-            tx.execute(
-                "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                params![mn_id],
-            )?;
-            tx.execute(
-                "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-                params![mn_id, embedding.as_bytes()],
-            )?;
-        }
-
-        // Also update legacy memory_vectors
-        tx.execute(
-            "DELETE FROM memory_vectors WHERE memory_id = ?1",
-            params![memory_id],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
-            params![memory_id, embedding.as_bytes()],
-        )?;
-
-        tx.commit()?;
+    pub fn rename_memory(&self, old_title: &str, new_title: &str, embedding: &[f32]) -> Result<()> {
+        self.apply(&[Op::Rename {
+            target: old_title.into(),
+            new_title: new_title.into(),
+            embedding: embedding.to_vec(),
+        }])?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn edit_memory(
         &self,
         title: &str,
@@ -1484,153 +1039,44 @@ impl MemoryStore {
         remove_mnemonics: &[String],
         mnemonic_embeddings: &[Vec<f32>],
     ) -> Result<EditResult> {
-        let tx = self.conn.unchecked_transaction()?;
-
-        let (memory_id, current_tags_json): (i64, String) = tx
-            .query_row(
-                "SELECT id, tags FROM memories WHERE title = ?1",
-                params![title],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|_| anyhow!("memory not found: {}", title))?;
-
-        // Update tags
-        let mut tags: Vec<String> = serde_json::from_str(&current_tags_json).unwrap_or_default();
-        for t in add_tags {
-            if !tags.contains(t) {
-                tags.push(t.clone());
-            }
+        let mut ops = Vec::new();
+        if !add_tags.is_empty() || !remove_tags.is_empty() {
+            ops.push(Op::Tags { target: title.into(), add: add_tags.to_vec(), remove: remove_tags.to_vec() });
         }
-        tags.retain(|t| !remove_tags.contains(t));
-        let tags_json = serde_json::to_string(&tags)?;
-
-        tx.execute(
-            "UPDATE memories SET tags = ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![tags_json, memory_id],
-        )?;
-
-        // Update title + re-embed if requested
-        let final_title = if let Some(new_t) = new_title {
-            let embedding = new_embedding
-                .ok_or_else(|| anyhow!("new_embedding required when changing title"))?;
-
-            // Check for conflict
-            let conflict: bool = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM memories WHERE title = ?1 AND id != ?2",
-                    params![new_t, memory_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map(|c| c > 0)?;
-            if conflict {
-                return Err(anyhow!("title already exists: {}", new_t));
+        let target = match new_title {
+            Some(t) => {
+                let embedding = new_embedding
+                    .ok_or_else(|| anyhow!("new_embedding required when changing title"))?;
+                ops.push(Op::Rename { target: title.into(), new_title: t.into(), embedding: embedding.to_vec() });
+                t
             }
-
-            // Update title + keep mnemonic synced
-            tx.execute(
-                "UPDATE memories SET title = ?1, mnemonic = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![new_t, memory_id],
-            )?;
-
-            // Rename primary mnemonic in mnemonics table
-            tx.execute(
-                "UPDATE mnemonics SET text = ?1 WHERE memory_id = ?2 AND text = ?3",
-                params![new_t, memory_id, title],
-            )?;
-
-            // Re-embed primary mnemonic
-            let primary_mn_id: Option<i64> = tx.query_row(
-                "SELECT id FROM mnemonics WHERE text = ?1",
-                params![new_t],
-                |row| row.get(0),
-            ).ok();
-            if let Some(mn_id) = primary_mn_id {
-                tx.execute(
-                    "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                    params![mn_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-                    params![mn_id, embedding.as_bytes()],
-                )?;
-            }
-
-            // Also update legacy memory_vectors
-            tx.execute(
-                "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                params![memory_id],
-            )?;
-            tx.execute(
-                "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
-                params![memory_id, embedding.as_bytes()],
-            )?;
-
-            new_t.to_string()
-        } else {
-            title.to_string()
+            None => title,
         };
-
-        // Add new mnemonics
-        for (i, mn_text) in add_mnemonics.iter().enumerate() {
-            tx.execute(
-                "INSERT OR IGNORE INTO mnemonics (memory_id, text) VALUES (?1, ?2)",
-                params![memory_id, mn_text],
-            )?;
-            if let Some(emb) = mnemonic_embeddings.get(i) {
-                let mn_id: i64 = tx.query_row(
-                    "SELECT id FROM mnemonics WHERE text = ?1",
-                    params![mn_text],
-                    |row| row.get(0),
-                )?;
-                tx.execute(
-                    "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                    params![mn_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
-                    params![mn_id, emb.as_bytes()],
-                )?;
-            }
+        for (text, emb) in add_mnemonics.iter().zip(mnemonic_embeddings) {
+            ops.push(Op::AddAlias { target: target.into(), text: text.clone(), embedding: emb.clone() });
         }
-
-        // Remove mnemonics
-        for mn_text in remove_mnemonics {
-            // Guard: cannot remove last mnemonic
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM mnemonics WHERE memory_id = ?1",
-                params![memory_id],
-                |row| row.get(0),
-            )?;
-            if count <= 1 {
-                return Err(anyhow!("cannot remove the last mnemonic"));
-            }
-            let mn_id: Option<i64> = tx.query_row(
-                "SELECT id FROM mnemonics WHERE memory_id = ?1 AND text = ?2",
-                params![memory_id, mn_text],
-                |row| row.get(0),
-            ).ok();
-            if let Some(mn_id) = mn_id {
-                tx.execute(
-                    "DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1",
-                    params![mn_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM mnemonics WHERE id = ?1",
-                    params![mn_id],
-                )?;
-            }
+        for text in remove_mnemonics {
+            ops.push(Op::RemoveAlias { target: target.into(), text: text.clone() });
         }
+        self.edit(title, target, &ops)
+    }
 
-        // Collect final mnemonics list
-        let mnemonics = Self::get_mnemonics_for_memory(&tx, memory_id)?;
-
-        tx.commit()?;
+    /// Apply `ops` to one memory and report its resulting state. `title` is its
+    /// key before the edit; `after` its key once `ops` have run.
+    pub fn edit(&self, title: &str, after: &str, ops: &[Op]) -> Result<EditResult> {
+        self.apply(ops)?;
+        let id = resolve(&self.conn, after)?;
+        let (new_title, tags_json): (String, String) = self.conn.query_row(
+            "SELECT title, tags FROM memories WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(EditResult {
+            re_embedded: new_title != title,
             old_mnemonic: title.to_string(),
-            new_mnemonic: final_title,
-            tags,
-            mnemonics,
-            re_embedded: new_title.is_some(),
+            new_mnemonic: new_title,
+            tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            mnemonics: Self::get_mnemonics_for_memory(&self.conn, id)?,
         })
     }
 
@@ -1666,41 +1112,27 @@ impl MemoryStore {
         Ok(count)
     }
 
-    pub fn delete_memory(&self, title: &str) -> Result<bool> {
-        // Must manually delete mnemonic_vectors rows first (vec0 doesn't support FK CASCADE)
-        let memory_id: Option<i64> = self.conn.query_row(
-            "SELECT id FROM memories WHERE title = ?1",
-            params![title],
-            |row| row.get(0),
-        ).ok();
-        if let Some(mid) = memory_id {
-            self.conn.execute(
-                "DELETE FROM mnemonic_vectors WHERE mnemonic_id IN (SELECT id FROM mnemonics WHERE memory_id = ?1)",
-                params![mid],
-            )?;
-            // Also clean up legacy memory_vectors
-            self.conn.execute(
-                "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                params![mid],
-            )?;
-        }
-        let rows = self.conn.execute(
-            "DELETE FROM memories WHERE title = ?1",
-            params![title],
-        )?;
-        Ok(rows > 0)
+    /// Permanently delete a memory, its aliases, vectors and links.
+    pub fn delete_memory(&self, key: &str) -> Result<bool> {
+        let Ok(id) = resolve(&self.conn, key) else { return Ok(false) };
+        let tx = self.conn.unchecked_transaction()?;
+        purge(&tx, id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
-    pub fn list_tags(&self) -> Result<Vec<TagCount>> {
+    /// Tags on active memories, with counts; only those starting with `prefix` if given.
+    pub fn list_tags(&self, prefix: Option<&str>) -> Result<Vec<TagCount>> {
         let mut stmt = self.conn.prepare(
             "SELECT json_each.value AS tag, COUNT(*) AS count
              FROM memories, json_each(memories.tags)
+             WHERE memories.status = 'active' AND substr(json_each.value, 1, length(?1)) = ?1
              GROUP BY tag
              ORDER BY count DESC, tag ASC",
         )?;
 
         let results = stmt
-            .query_map([], |row| {
+            .query_map(params![prefix.unwrap_or("")], |row| {
                 Ok(TagCount {
                     tag: row.get(0)?,
                     count: row.get(1)?,
@@ -1713,7 +1145,7 @@ impl MemoryStore {
 
     pub fn get_all_links(&self) -> Result<Vec<MemoryLink>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.title, t.title, ml.link_type, ml.created_at
+            "SELECT s.title, t.title, ml.link_type, ml.created_at, s.sid, t.sid
              FROM memory_links ml
              JOIN memories s ON s.id = ml.source_id
              JOIN memories t ON t.id = ml.target_id",
@@ -1725,6 +1157,8 @@ impl MemoryStore {
                 Ok(MemoryLink {
                     source_mnemonic: row.get(0)?,
                     target_mnemonic: row.get(1)?,
+                    source_id: row.get(4)?,
+                    target_id: row.get(5)?,
                     link_type: row.get(2)?,
                     created_at: parse_sqlite_datetime(&created_at_str),
                 })
@@ -1753,22 +1187,60 @@ fn days_between(earlier: Timestamp, later: Timestamp) -> f64 {
     (later.duration_since(earlier).as_secs_f64() / 86400.0).max(0.0)
 }
 
-struct MemoryRow {
-    memory_id: i64,
-    mnemonic: String,
-    content: String,
-    tags_json: String,
-    distance: f64,
-    created_at: String,
-    updated_at: String,
-    recall_count: i64,
-    last_recalled_at: Option<String>,
-    useful_count: i64,
-    not_useful_count: i64,
+fn purge(conn: &Connection, id: i64) -> Result<()> {
+    // vec0 tables have no FK cascade
+    conn.execute(
+        "DELETE FROM mnemonic_vectors WHERE mnemonic_id IN (SELECT id FROM mnemonics WHERE memory_id = ?1)",
+        params![id],
+    )?;
+    conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?1", params![id])?;
+    conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+    Ok(())
 }
+
+const TAG_SEPARATORS: [char; 2] = ['/', ':'];
+
+/// `tag` is `parent` or sits below it (`parent/…`, `parent:…`).
+fn tag_within(tag: &str, parent: &str) -> bool {
+    tag.strip_prefix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(TAG_SEPARATORS))
+}
+
+/// Group tags one level below `parent` (or at the top level), counting
+/// distinct memories and distinct tags in each group.
+fn group_tags(rows: &[Headline], parent: Option<&str>) -> Vec<TagGroup> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut groups: BTreeMap<String, (HashSet<&str>, HashSet<&str>)> = BTreeMap::new();
+    for h in rows {
+        for t in &h.tags {
+            let (base, rest) = match parent {
+                None => ("", t.as_str()),
+                Some(p) if t.len() > p.len() && tag_within(t, p) => t.split_at(p.len() + 1),
+                Some(_) => continue,
+            };
+            let seg_end = rest.find(TAG_SEPARATORS).unwrap_or(rest.len());
+            let key = format!("{base}{}", &rest[..seg_end]);
+            let entry = groups.entry(key).or_default();
+            entry.0.insert(&h.id);
+            entry.1.insert(t);
+        }
+    }
+    let mut out: Vec<TagGroup> = groups
+        .into_iter()
+        .map(|(tag, (mems, tags))| TagGroup {
+            subtags: tags.iter().filter(|t| **t != tag).count(),
+            memories: mems.len(),
+            tag,
+        })
+        .collect();
+    out.sort_by(|a, b| b.memories.cmp(&a.memories).then_with(|| a.tag.cmp(&b.tag)));
+    out
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySummary {
+    pub id: String,
     pub mnemonic: String,
     pub content: String,
     pub tags: Vec<String>,
@@ -1777,6 +1249,78 @@ pub struct MemorySummary {
     pub recall_count: i64,
     pub useful_count: i64,
     pub not_useful_count: i64,
+    pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecallOptions<'a> {
+    pub limit: usize,
+    pub tags: Option<&'a [String]>,
+    pub fts_query: Option<&'a str>,
+    pub exclude_tags: Option<&'a [String]>,
+    pub include_retired: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Recalled {
+    pub memories: Vec<Memory>,
+    /// Retired memories that would have ranked, and what replaced them.
+    pub superseded: Vec<Superseded>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Superseded {
+    pub mnemonic: String,
+    pub id: String,
+    pub successor: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Got {
+    pub key: String,
+    pub memory: Option<Memory>,
+    /// Title of the retired memory `key` named, when forwarded to its successor.
+    pub forwarded_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListOptions<'a> {
+    pub tag: Option<&'a str>,
+    /// Cursor: the last title of the previous page.
+    pub after: Option<&'a str>,
+    pub limit: usize,
+    pub include_retired: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Headline {
+    pub id: String,
+    pub mnemonic: String,
+    pub tags: Vec<String>,
+    pub updated_at: Timestamp,
+    pub chars: usize,
+    pub status: Status,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagGroup {
+    pub tag: String,
+    pub memories: usize,
+    pub subtags: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ListPage {
+    pub groups: Vec<TagGroup>,
+    pub items: Vec<Headline>,
+    /// Memories matching the filter, across all pages.
+    pub total: usize,
+    /// Index of the first item within the filter.
+    pub start: usize,
+    pub untagged: usize,
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1787,7 +1331,11 @@ pub struct TagCount {
 
 #[derive(Debug, Clone)]
 pub struct MemorizeResult {
+    /// Short id of the memory written.
+    pub id: String,
     pub merged_with: Option<String>,
+    /// The mnemonic named a retired memory, which is now active again.
+    pub restored: bool,
     pub neighbors: Vec<MemorizeNeighbor>,
 }
 
@@ -2487,6 +2035,190 @@ mod tests {
         let s = summaries.iter().find(|s| s.mnemonic == "summary-test").unwrap();
         assert_eq!(s.mnemonics.len(), 2);
 
+        Ok(())
+    }
+
+    /// Unit vector along axis `i`: distinct axes are far apart (distance √2).
+    fn axis(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 384];
+        v[i] = 1.0;
+        v
+    }
+
+    #[test]
+    fn short_ids_are_assigned_and_resolve() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        let r = store.memorize("alpha", "a", &[], &axis(0))?;
+        assert!(r.id.len() >= 6);
+        let by_id = store.get_memory_by_mnemonic(&format!("#{}", r.id))?.unwrap();
+        assert_eq!(by_id.mnemonic, "alpha");
+        assert_eq!(store.get_memory_by_mnemonic(&r.id)?.unwrap().id, r.id);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_backfills_short_ids() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("old row", "x", &[], &axis(0))?;
+        store.conn().execute_batch("DROP INDEX idx_memories_sid; UPDATE memories SET sid = NULL;")?;
+        store.migrate()?;
+        let m = store.get_memory_by_mnemonic("old row")?.unwrap();
+        assert_eq!(m.id.len(), 6);
+        assert_eq!(m.status, Status::Active);
+        Ok(())
+    }
+
+    #[test]
+    fn retire_hides_from_recall_and_leaves_a_stub() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("old fact", "wrong", &[], &axis(0))?;
+        store.memorize("new fact", "right", &[], &axis(1))?;
+        store.memorize("orphan", "nobody replaced me", &[], &axis(2))?;
+        // Close to "old fact", so it outranks "new fact" for that query.
+        let mut near = axis(0);
+        near[0] = 0.97;
+        near[3] = 0.2425;
+        store.memorize("near", "neighbour", &[], &near)?;
+        store.retire("old fact", Some("new fact"))?;
+        store.retire("orphan", None)?;
+
+        let opts = RecallOptions { limit: 1, ..Default::default() };
+        let r = store.recall_with(&axis(0), &opts)?;
+        assert!(r.memories.iter().all(|m| m.mnemonic != "old fact"));
+        assert_eq!(r.superseded.len(), 1);
+        assert_eq!(r.superseded[0].successor, "new fact");
+
+        let r = store.recall_with(&axis(2), &opts)?;
+        assert!(r.memories.iter().all(|m| m.mnemonic != "orphan"));
+        assert!(r.superseded.is_empty(), "no stub without a successor");
+
+        let opts = RecallOptions { limit: 1, include_retired: true, ..Default::default() };
+        let r = store.recall_with(&axis(0), &opts)?;
+        assert_eq!(r.memories[0].mnemonic, "old fact");
+        assert_eq!(r.memories[0].status, Status::Retired);
+        assert_eq!(r.memories[0].superseded_by.as_deref(), Some("new fact"));
+        Ok(())
+    }
+
+    #[test]
+    fn get_forwards_retired_to_successor() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("v1", "one", &[], &axis(0))?;
+        store.memorize("v2", "two", &[], &axis(1))?;
+        store.memorize("v3", "three", &[], &axis(2))?;
+        store.retire("v1", Some("v2"))?;
+        store.retire("v2", Some("v3"))?;
+
+        let got = store.get(&["v1".into()], false)?;
+        assert_eq!(got[0].memory.as_ref().unwrap().mnemonic, "v3");
+        assert_eq!(got[0].forwarded_from.as_deref(), Some("v1"));
+
+        let got = store.get(&["v1".into()], true)?;
+        assert_eq!(got[0].memory.as_ref().unwrap().mnemonic, "v1");
+        assert!(store.get(&["missing".into()], false)?[0].memory.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_retires_discard_and_keeps_supersedes_link() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("keep", "k", &[], &axis(0))?;
+        store.memorize("discard", "d", &[], &axis(1))?;
+        store.merge("keep", "discard", &axis(0))?;
+
+        let discard = store.get(&["discard".into()], true)?.remove(0).memory.unwrap();
+        assert_eq!(discard.status, Status::Retired);
+        assert_eq!(discard.content, "d", "retired memory keeps its own content");
+        assert!(discard.links.iter().any(|l| l.link_type == "supersedes" && l.source_mnemonic == "keep"));
+        // The discard's title is now an alias of keep, so lookups reach keep.
+        assert_eq!(store.get(&["discard".into()], false)?[0].memory.as_ref().unwrap().mnemonic, "keep");
+
+        // Restore takes the title mnemonic back.
+        store.restore(&discard.id, &axis(1))?;
+        let restored = store.get_memory_by_mnemonic("discard")?.unwrap();
+        assert_eq!(restored.status, Status::Active);
+        assert!(restored.mnemonics.contains(&"discard".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn memorize_on_retired_restores_it() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("note", "first", &[], &axis(0))?;
+        store.retire("note", None)?;
+        let r = store.memorize("note", "second", &[], &axis(0))?;
+        assert!(r.restored);
+        let m = store.get_memory_by_mnemonic("note")?.unwrap();
+        assert_eq!((m.status, m.content.as_str()), (Status::Active, "second"));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_is_all_or_nothing() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("a", "a", &[], &axis(0))?;
+        let err = store.apply(&[
+            Op::Append { target: "a".into(), text: "more".into() },
+            Op::Retire { target: "missing".into(), superseded_by: None },
+        ]);
+        assert!(err.is_err());
+        assert_eq!(store.get_memory_by_mnemonic("a")?.unwrap().content, "a");
+        Ok(())
+    }
+
+    #[test]
+    fn gc_purges_only_unreferenced_retired() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("orphan", "x", &[], &axis(0))?;
+        store.memorize("old", "x", &[], &axis(1))?;
+        store.memorize("new", "x", &[], &axis(2))?;
+        store.retire("orphan", None)?;
+        store.retire("old", Some("new"))?;
+        let purged = store.gc(0)?;
+        assert_eq!(purged, vec!["orphan".to_string()]);
+        assert!(store.get_memory_by_mnemonic("orphan")?.is_none());
+        assert!(store.get_memory_by_mnemonic("old")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn list_groups_then_pages() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        let tags = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        store.memorize("r1", "x", &tags(&["research/a"]), &axis(0))?;
+        store.memorize("r2", "xx", &tags(&["research/a", "research/b"]), &axis(1))?;
+        store.memorize("r3", "x", &tags(&["research"]), &axis(2))?;
+        store.memorize("p1", "x", &tags(&["project:trivia"]), &axis(3))?;
+        store.memorize("loose", "x", &[], &axis(4))?;
+        store.memorize("gone", "x", &tags(&["research/a"]), &axis(5))?;
+        store.retire("gone", None)?;
+        let all = |_: &[String]| true;
+
+        let top = store.list(&ListOptions { limit: 10, ..Default::default() }, &all)?;
+        assert!(top.items.is_empty());
+        assert_eq!(top.untagged, 1);
+        let research = top.groups.iter().find(|g| g.tag == "research").unwrap();
+        assert_eq!((research.memories, research.subtags), (3, 2));
+        assert!(top.groups.iter().any(|g| g.tag == "project"));
+
+        let page = store.list(&ListOptions { tag: Some("research"), limit: 2, ..Default::default() }, &all)?;
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.iter().map(|h| h.mnemonic.as_str()).collect::<Vec<_>>(), ["r1", "r2"]);
+        assert_eq!(page.groups.iter().map(|g| g.tag.as_str()).collect::<Vec<_>>(), ["research/a", "research/b"]);
+        let next = page.next.clone().unwrap();
+        let page2 = store.list(&ListOptions { tag: Some("research"), limit: 2, after: Some(&next), ..Default::default() }, &all)?;
+        assert_eq!(page2.items.iter().map(|h| h.mnemonic.as_str()).collect::<Vec<_>>(), ["r3"]);
+        assert!(page2.next.is_none());
+
+        // `research` must not match `researchers`.
+        store.memorize("other", "x", &tags(&["researchers"]), &axis(6))?;
+        let page = store.list(&ListOptions { tag: Some("research"), limit: 10, ..Default::default() }, &all)?;
+        assert_eq!(page.total, 3);
+
+        let everything = store.list(&ListOptions { tag: Some("*"), limit: 100, ..Default::default() }, &all)?;
+        assert_eq!(everything.total, 6);
+        let with_retired = store.list(&ListOptions { tag: Some("*"), limit: 100, include_retired: true, ..Default::default() }, &all)?;
+        assert_eq!(with_retired.total, 7);
         Ok(())
     }
 }

@@ -1,12 +1,18 @@
+export type Status = 'active' | 'retired'
+
 export interface MemorySummary {
+  id: string
   mnemonic: string
   content: string
   tags: string[]
   mnemonics?: string[]
   recall_count: number
+  status: Status
+  superseded_by?: string
 }
 
 export interface Memory {
+  id: string
   mnemonic: string
   content: string
   tags: string[]
@@ -17,6 +23,8 @@ export interface Memory {
   recall_count: number
   last_recalled_at: string | null
   links: MemoryLink[]
+  status: Status
+  superseded_by?: string
 }
 
 export interface MemoryLink {
@@ -117,8 +125,13 @@ export const api = {
       body: JSON.stringify({ content, tags, ...(newMnemonic && newMnemonic !== mnemonic ? { mnemonic: newMnemonic } : {}) }),
     }).then(r => json<{ ok: boolean; mnemonic?: string }>(r)),
 
-  deleteMemory: (mnemonic: string) =>
-    fetch(url(`/api/memories/${enc(mnemonic)}`), { method: 'DELETE' })
+  /** Retires the memory; `purge` deletes it permanently. */
+  deleteMemory: (mnemonic: string, purge = false) =>
+    fetch(url(`/api/memories/${enc(mnemonic)}${purge ? '?purge=true' : ''}`), { method: 'DELETE' })
+      .then(r => json<{ ok: boolean }>(r)),
+
+  restoreMemory: (mnemonic: string) =>
+    fetch(url(`/api/memories/${enc(mnemonic)}/restore`), { method: 'POST' })
       .then(r => json<{ ok: boolean }>(r)),
 
   search: (q: string, limit = 10, tags?: string[]) => {

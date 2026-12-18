@@ -32,6 +32,7 @@ cargo test -p trivia-core -- test_name
 
 ### `crates/core` (trivia-core)
 
+- **`changeset.rs`** — the single write path: `MemoryStore::apply(&[Op])` runs ops (memorize, edit, alias, link, merge, retire, restore) in one transaction. Public write methods are wrappers.
 - **`store.rs`** — `MemoryStore` wrapping a single `rusqlite::Connection`. SQLite schema: `memories` table, `memory_vectors` (sqlite-vec, float[384] KNN via L2), `memory_links` (typed edges), `memory_fts` (FTS5 with porter stemmer, synced via triggers). Additive migration — no version table, `ADD COLUMN IF NOT EXISTS` pattern.
 - **`embedder.rs`** — `Embedder` wrapping `fastembed::TextEmbedding` (AllMiniLM-L6-V2, 384 dims). Embeds the **mnemonic**, not the content.
 - **`config.rs`** — `TriviaConfig` from `trivia.toml`, discovered by walking up from `CLAUDE_PLUGIN_ROOT` or CWD.
@@ -40,7 +41,7 @@ cargo test -p trivia-core -- test_name
 ### `apps/cli` (trivia-cli → binary `trivia`)
 
 - **`main.rs`** — Clap CLI. Auto-detects MCP mode when stdin is not a TTY and no args given. DB path: `TRIVIA_DB` env > config > `~/.claude/trivia.db`.
-- **`mcp.rs`** — MCP server via `tower-mcp` + `StdioTransport`. Tools: memorize, recall, rate, link, merge, edit, rename-tag, export, import, list-tags. Uses `Arc<Mutex<MemoryStore>>` / `Arc<Mutex<Embedder>>` for async.
+- **`mcp.rs`** — MCP server via `tower-mcp` + `StdioTransport`. Tools: memorize, recall, list, get, rate, link, merge, edit, rename-tag, export, import, list-tags. Uses `Arc<Mutex<MemoryStore>>` / `Arc<Mutex<Embedder>>` for async.
 - **`www.rs`** — Axum REST API. Static files embedded at compile time via `include_dir!("www/dist")` with SPA fallback.
 
 ### `apps/cli/www` (React web UI)
@@ -52,5 +53,7 @@ React 19 + TypeScript + Vite + Tailwind 4 + React Query + React Router 7 + d3 (f
 - **Composite recall scoring:** similarity (1.0), FTS (0.5), tag boost (0.2), rating (0.15), recency (0.1, 7-day half-life), link (0.1), frequency (0.05).
 - **Auto-merge threshold:** 0.15 distance on memorize. **Auto-link threshold:** 0.30.
 - **Tags** stored as JSON arrays in SQLite; queried with `json_each()`.
-- **UUIDs** preserved across upserts for export/import roundtrip fidelity.
+- **UUIDs** preserved across upserts for export/import roundtrip fidelity. **Short ids** (`sid`) are the shortest unused 6+ hex prefix of the uuid; anything taking a mnemonic also accepts one.
+- **Retire, don't delete:** `status` is `active` | `retired`. Recall, list and neighbour search skip retired memories; recall returns a stub for a retired memory that would have ranked and has a successor (inbound `supersedes` link). `merge` retires the discard. Hard delete is `gc` / web purge only.
+- **Import is a reconcile** in one transaction: matched by uuid; title, content, tags, aliases, status and links between imported memories follow the files. `--prune` retires in-scope memories with no file.
 - Core is synchronous `rusqlite`; async servers wrap in `tokio::sync::Mutex`.

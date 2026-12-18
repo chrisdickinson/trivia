@@ -9,7 +9,10 @@ use tower_mcp::extract::{Extension, Json, State};
 use tower_mcp::oauth::token::TokenClaims;
 use tower_mcp::transport::stdio::StdioTransport;
 use tower_mcp::{CallToolResult, McpRouter, ToolBuilder};
-use trivia_core::{Embedder, Memory, MemoryStore, MemorizeResult, TriviaConfig};
+use trivia_core::{
+    Embedder, Got, ListOptions, ListPage, Memory, MemoryStore, MemorizeResult, Op, RecallOptions,
+    Status, Superseded, TriviaConfig,
+};
 
 use crate::acl::Acl;
 use crate::auth_middleware::acl_from_claims;
@@ -48,20 +51,66 @@ struct RecallInput {
     exclude_tags: Option<Vec<String>>,
     /// Maximum body characters to return per memory (truncates with "... (N more chars)")
     truncate: Option<usize>,
+    /// Also return retired memories (hidden by default)
+    #[serde(default)]
+    include_retired: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListInput {
+    /// Tag to list. Includes memories tagged below it (`tag/…`, `tag:…`). Omit to see tag groups only; use "*" for every memory.
+    tag: Option<String>,
+    /// Cursor from the previous page's "next" line
+    cursor: Option<String>,
+    /// Page size (default: 50, max: 200)
+    limit: Option<usize>,
+    /// Include retired memories
+    #[serde(default)]
+    include_retired: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetInput {
+    /// Short ids (as shown by list/recall, e.g. "a1b2c3") or exact mnemonics. Up to 20.
+    ids: Vec<String>,
+    /// Return a retired memory itself instead of forwarding to its successor
+    #[serde(default)]
+    include_retired: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListTagsInput {
+    /// Only tags starting with this prefix (e.g. "research/")
+    prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RetireInput {
+    /// Mnemonic or short id of the memory that replaces this one, if any
+    superseded_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MergeInput {
     /// Mnemonic of the memory to keep
     keep: String,
-    /// Mnemonic of the memory to absorb and delete
+    /// Mnemonic of the memory to absorb and retire
     discard: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EditInput {
-    /// Current mnemonic of the memory to edit
+    /// Mnemonic or short id of the memory to edit
     mnemonic: String,
+    /// Replace the memory's content
+    content: Option<String>,
+    /// Append text to the memory's content (after a blank line)
+    append: Option<String>,
+    /// Retire the memory: hidden from recall and list, links and aliases kept. Pass `{}` when it is simply wrong, or name its replacement.
+    retire: Option<RetireInput>,
+    /// Restore a retired memory
+    #[serde(default)]
+    restore: bool,
     /// New mnemonic (will re-embed the memory)
     new_mnemonic: Option<String>,
     /// Tags to add
@@ -119,14 +168,20 @@ struct LinkInput {
     target: String,
     /// Type of link: "related", "supersedes", or "derived_from"
     link_type: String,
+    /// Remove this link instead of creating it
+    #[serde(default)]
+    remove: bool,
 }
 
 fn format_memorize_response(mnemonic: &str, result: &MemorizeResult) -> String {
     let mut output = if let Some(ref merged) = result.merged_with {
-        format!("Memorized and merged with: {merged}")
+        format!("Memorized #{} and merged with: {merged}", result.id)
     } else {
-        format!("Memorized: {mnemonic}")
+        format!("Memorized: {mnemonic} #{}", result.id)
     };
+    if result.restored {
+        output.push_str("\n(This mnemonic named a retired memory; it is active again.)");
+    }
 
     if !result.neighbors.is_empty() {
         output.push_str("\n\nNearby memories:");
@@ -171,11 +226,34 @@ fn format_memories(memories: &[Memory], truncate: Option<usize>) -> String {
     let mut output = String::new();
     for (i, mem) in memories.iter().enumerate() {
         output.push_str(&format!(
-            "{}. [{}] (score: {:.4})\n",
+            "{}. [{}] #{} (score: {:.4})\n",
             i + 1,
             mem.mnemonic,
+            mem.id,
             mem.score,
         ));
+        output.push_str(&format_memory_body(mem, truncate));
+    }
+    output
+}
+
+fn format_superseded(stubs: &[Superseded]) -> String {
+    stubs
+        .iter()
+        .map(|s| format!("[{}] #{} → superseded by [{}]\n", s.mnemonic, s.id, s.successor))
+        .collect()
+}
+
+/// Metadata lines, then the (optionally truncated) body.
+fn format_memory_body(mem: &Memory, truncate: Option<usize>) -> String {
+    let mut output = String::new();
+    {
+        if mem.status == Status::Retired {
+            match &mem.superseded_by {
+                Some(s) => output.push_str(&format!("   status: retired → superseded by [{s}]\n")),
+                None => output.push_str("   status: retired\n"),
+            }
+        }
         output.push_str(&format!(
             "   created: {} | updated: {} | recalled: {} times\n",
             mem.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -199,12 +277,12 @@ fn format_memories(memories: &[Memory], truncate: Option<usize>) -> String {
                 .links
                 .iter()
                 .map(|l| {
-                    let other = if l.source_mnemonic == mem.mnemonic {
-                        &l.target_mnemonic
+                    let (other, id) = if l.source_mnemonic == mem.mnemonic {
+                        (&l.target_mnemonic, &l.target_id)
                     } else {
-                        &l.source_mnemonic
+                        (&l.source_mnemonic, &l.source_id)
                     };
-                    format!("{} ({})", other, l.link_type)
+                    format!("{other} #{id} ({})", l.link_type)
                 })
                 .collect();
             output.push_str(&format!("   links: {}\n", link_strs.join(", ")));
@@ -227,6 +305,77 @@ fn format_memories(memories: &[Memory], truncate: Option<usize>) -> String {
         output.push('\n');
     }
     output
+}
+
+fn format_list(page: &ListPage, tag: Option<&str>) -> String {
+    let mut out = String::new();
+    let Some(tag) = tag else {
+        out.push_str(&format!(
+            "{} memories in {} tag groups ({} untagged). Call `list` with a tag to see its memories, or tag \"*\" for all.\n\n",
+            page.total,
+            page.groups.len(),
+            page.untagged
+        ));
+        for g in &page.groups {
+            out.push_str(&format!("{} ({} memories", g.tag, g.memories));
+            if g.subtags > 0 {
+                out.push_str(&format!(", {} subtags", g.subtags));
+            }
+            out.push_str(")\n");
+        }
+        return out;
+    };
+    if page.total == 0 {
+        return format!("No memories tagged {tag} or below it. Try `list` with no tag, or `list-tags` with a prefix.");
+    }
+    out.push_str(&format!(
+        "{tag}: {} memories; showing {}–{}.\n",
+        page.total,
+        page.start + 1,
+        page.start + page.items.len()
+    ));
+    if !page.groups.is_empty() {
+        let groups: Vec<String> = page.groups.iter().map(|g| format!("{} ({})", g.tag, g.memories)).collect();
+        out.push_str(&format!("Subgroups: {}\n", groups.join(", ")));
+    }
+    out.push('\n');
+    for h in &page.items {
+        let tags: Vec<&str> = h.tags.iter().map(String::as_str).filter(|t| *t != tag).collect();
+        out.push_str(&format!("#{} {}", h.id, h.mnemonic));
+        if !tags.is_empty() {
+            out.push_str(&format!(" [{}]", tags.join(", ")));
+        }
+        out.push_str(&format!(" ({} chars, {})", h.chars, h.updated_at.strftime("%Y-%m-%d")));
+        if h.status == Status::Retired {
+            out.push_str(" retired");
+        }
+        out.push('\n');
+    }
+    if let Some(next) = &page.next {
+        out.push_str(&format!("\nMore: call `list` again with cursor {}\n", serde_json::to_string(next).unwrap_or_default()));
+    }
+    out
+}
+
+fn format_got(got: &[Got]) -> String {
+    let mut out = String::new();
+    for g in got {
+        let Some(mem) = &g.memory else {
+            out.push_str(&format!("[{}] not found\n\n", g.key));
+            continue;
+        };
+        out.push_str(&format!("[{}] #{}\n", mem.mnemonic, mem.id));
+        if let Some(from) = &g.forwarded_from {
+            out.push_str(&format!("   (requested [{from}], which is retired and superseded by this)\n"));
+        }
+        out.push_str(&format!(
+            "   created: {} | updated: {}\n",
+            mem.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            mem.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ));
+        out.push_str(&format_memory_body(mem, None));
+    }
+    out
 }
 
 /// Helper: look up a memory's tags by mnemonic. Returns None if not found.
@@ -316,16 +465,24 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                 let embedding = app.embedder.lock().await.embed(&input.query)
                     .tool_context("embedding failed")?;
                 let limit = input.limit.unwrap_or(5).clamp(1, 10);
-                let tags = input.tags.as_deref();
-                let fts = input.full_text_search.as_deref();
-                let exclude = input.exclude_tags.as_deref();
-                let mut memories = app.store.lock().await
-                    .recall(&embedding, limit, tags, fts, exclude)
+                let opts = RecallOptions {
+                    limit,
+                    tags: input.tags.as_deref(),
+                    fts_query: input.full_text_search.as_deref(),
+                    exclude_tags: input.exclude_tags.as_deref(),
+                    include_retired: input.include_retired,
+                };
+                let recalled = app.store.lock().await
+                    .recall_with(&embedding, &opts)
                     .tool_context("recall failed")?;
+                let mut memories = recalled.memories;
+                let mut superseded = recalled.superseded;
 
                 // ACL: post-filter by read access
                 if !acl.is_open() {
                     memories.retain(|m| acl.check_read(&m.tags));
+                    // Stubs name memories the caller may not read; drop them.
+                    superseded.clear();
                 }
 
                 // Apply min_score: param > config > 0.0
@@ -334,12 +491,14 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                     .unwrap_or(0.0);
                 memories.retain(|m| m.score >= min_score);
 
-                if memories.is_empty() {
+                if memories.is_empty() && superseded.is_empty() {
                     return Ok(CallToolResult::text("No memories found."));
                 }
 
                 let truncate = input.truncate.or(app.config.recall.body_max_chars);
-                Ok(CallToolResult::text(format_memories(&memories, truncate)))
+                let mut output = format_memories(&memories, truncate);
+                output.push_str(&format_superseded(&superseded));
+                Ok(CallToolResult::text(output))
             },
         )
         .build();
@@ -400,7 +559,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let link = ToolBuilder::new("link")
-        .description("Create a link between two memories. Link types: \"related\" (topically connected), \"supersedes\" (source replaces target — used after corrections or updates), \"derived_from\" (source was created based on target).")
+        .description("Create or remove (`remove: true`) a link between two memories, named by mnemonic or short id. Link types: \"related\" (topically connected), \"supersedes\" (source replaces target — to retire the target too, use `edit` with `retire`), \"derived_from\" (source was created based on target).")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
@@ -421,10 +580,16 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                     }
                 }
 
-                app.store
-                    .lock()
-                    .await
-                    .link(&input.source, &input.target, &input.link_type)
+                let store = app.store.lock().await;
+                if input.remove {
+                    store.unlink(&input.source, &input.target, &input.link_type)
+                        .tool_context("unlink failed")?;
+                    return Ok(CallToolResult::text(format!(
+                        "Unlinked: {} --[{}]--> {}",
+                        input.source, input.link_type, input.target
+                    )));
+                }
+                store.link(&input.source, &input.target, &input.link_type)
                     .tool_context("link failed")?;
                 Ok(CallToolResult::text(format!(
                     "Linked: {} --[{}]--> {}",
@@ -436,7 +601,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let merge = ToolBuilder::new("merge")
-        .description("Merge two memories: keep absorbs discard's content, tags, and links. The discard memory is deleted. Use when two memories cover the same topic and should be one entry. Prefer `link` over merge when memories are related but distinct.")
+        .description("Merge two memories: keep absorbs discard's content, tags, aliases and links. The discard memory is retired as superseded by keep. Use when two memories cover the same topic and should be one entry. Prefer `link` over merge when memories are related but distinct.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
@@ -538,18 +703,19 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let list_tags = ToolBuilder::new("list-tags")
-        .description("List all unique tags with the number of memories using each tag.")
+        .description("List tags with the number of memories using each. Pass `prefix` to see one family (e.g. \"research/\"); to browse memories, use `list`.")
         .read_only()
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
-             Extension(claims): Extension<TokenClaims>| async move {
+             Extension(claims): Extension<TokenClaims>,
+             Json(input): Json<ListTagsInput>| async move {
                 let (acl, _username) = acl_from_claims(&claims, &app.acl);
                 let tags = app
                     .store
                     .lock()
                     .await
-                    .list_tags()
+                    .list_tags(input.prefix.as_deref())
                     .tool_context("list-tags failed")?;
 
                 // ACL: post-filter by read access
@@ -575,8 +741,62 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
         .build();
 
     let s = state.clone();
+    let list = ToolBuilder::new("list")
+        .description("Browse memories without searching. With no tag: tag groups and counts only. With a tag: one page of headlines (short id, mnemonic, other tags, size) for memories carrying that tag or any tag below it, plus its subgroups. Use this to enumerate a topic instead of repeated `recall`s; then fetch the bodies you need with `get`.")
+        .read_only()
+        .extractor_handler(
+            s,
+            |State(app): State<Arc<AppState>>,
+             Extension(claims): Extension<TokenClaims>,
+             Json(input): Json<ListInput>| async move {
+                let (acl, _username) = acl_from_claims(&claims, &app.acl);
+                let opts = ListOptions {
+                    tag: input.tag.as_deref(),
+                    after: input.cursor.as_deref(),
+                    limit: input.limit.unwrap_or(50).clamp(1, 200),
+                    include_retired: input.include_retired,
+                };
+                let visible = |tags: &[String]| acl.is_open() || acl.check_read(tags);
+                let page = app.store.lock().await
+                    .list(&opts, &visible)
+                    .tool_context("list failed")?;
+                Ok(CallToolResult::text(format_list(&page, input.tag.as_deref())))
+            },
+        )
+        .build();
+
+    let s = state.clone();
+    let get = ToolBuilder::new("get")
+        .description("Fetch full memories by short id (from `list` or `recall`) or exact mnemonic. Use instead of `recall` when you already know which memory you want. A retired memory forwards to the memory that superseded it.")
+        .read_only()
+        .extractor_handler(
+            s,
+            |State(app): State<Arc<AppState>>,
+             Extension(claims): Extension<TokenClaims>,
+             Json(input): Json<GetInput>| async move {
+                let (acl, _username) = acl_from_claims(&claims, &app.acl);
+                if input.ids.is_empty() || input.ids.len() > 20 {
+                    return Err(anyhow::anyhow!("provide 1 to 20 ids")).tool_context("get failed");
+                }
+                let mut got = app.store.lock().await
+                    .get(&input.ids, input.include_retired)
+                    .tool_context("get failed")?;
+                if !acl.is_open() {
+                    for g in &mut got {
+                        if g.memory.as_ref().is_some_and(|m| !acl.check_read(&m.tags)) {
+                            g.memory = None;
+                            g.forwarded_from = None;
+                        }
+                    }
+                }
+                Ok(CallToolResult::text(format_got(&got)))
+            },
+        )
+        .build();
+
+    let s = state.clone();
     let edit = ToolBuilder::new("edit")
-        .description("Edit an existing memory's mnemonic or tags. Use to disambiguate colliding mnemonics or fix tag assignments. If the mnemonic is changed, the memory will be re-embedded. Use add_mnemonics/remove_mnemonics to manage additional aliases — each alias gets its own embedding vector for improved recall coverage.")
+        .description("Edit an existing memory, named by mnemonic or short id: replace or append to its content, rename it, change tags or aliases, or retire/restore it. All changes in one call apply together or not at all. Retire a memory that is wrong or replaced (`retire: {}` or `retire: {superseded_by: \"…\"}`): it disappears from recall and list, and lookups of it forward to its replacement. There is no delete. Renaming re-embeds the memory; each alias gets its own embedding for recall.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
@@ -584,54 +804,82 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
              Json(input): Json<EditInput>| async move {
                 let (acl, _username) = acl_from_claims(&claims, &app.acl);
                 if input.new_mnemonic.is_none() && input.add_tags.is_empty() && input.remove_tags.is_empty()
-                    && input.add_mnemonics.is_empty() && input.remove_mnemonics.is_empty() {
-                    return Err(anyhow::anyhow!("provide at least one of: new_mnemonic, add_tags, remove_tags, add_mnemonics, remove_mnemonics"))
+                    && input.add_mnemonics.is_empty() && input.remove_mnemonics.is_empty()
+                    && input.content.is_none() && input.append.is_none() && input.retire.is_none() && !input.restore {
+                    return Err(anyhow::anyhow!("provide at least one of: content, append, new_mnemonic, add_tags, remove_tags, add_mnemonics, remove_mnemonics, retire, restore"))
                         .tool_context("edit failed");
                 }
+                if input.retire.is_some() && input.restore {
+                    return Err(anyhow::anyhow!("retire and restore are exclusive")).tool_context("edit failed");
+                }
 
-                // ACL: memory's current tags must grant update
+                // ACL: memory's current tags (and a named successor's) must grant update
+                let successor = input.retire.as_ref().and_then(|r| r.superseded_by.as_deref());
                 if !acl.is_open() {
-                    if let Some(tags) = memory_tags(&app.store, &input.mnemonic).await
-                        .tool_context("edit failed")? {
-                        if !acl.check_update(&tags) {
-                            return Err(anyhow::anyhow!(
-                                "access denied: your permissions are [{}] which do not grant update access",
-                                acl
-                            )).tool_context("edit denied");
+                    for mn in std::iter::once(input.mnemonic.as_str()).chain(successor) {
+                        if let Some(tags) = memory_tags(&app.store, mn).await
+                            .tool_context("edit failed")? {
+                            if !acl.check_update(&tags) {
+                                return Err(anyhow::anyhow!(
+                                    "access denied: your permissions are [{}] which do not grant update access",
+                                    acl
+                                )).tool_context("edit denied");
+                            }
                         }
                     }
                 }
 
+                let title = app.store.lock().await
+                    .get_memory_by_mnemonic(&input.mnemonic)
+                    .tool_context("edit failed")?
+                    .map(|m| m.mnemonic)
+                    .ok_or_else(|| anyhow::anyhow!("memory not found: {}", input.mnemonic))
+                    .tool_context("edit failed")?;
+                let after = input.new_mnemonic.clone().unwrap_or_else(|| title.clone());
+
                 let mut embedder = app.embedder.lock().await;
-                let new_embedding = match &input.new_mnemonic {
-                    Some(mn) => Some(
-                        embedder.embed(mn).tool_context("embedding failed")?
-                    ),
-                    None => None,
-                };
-                // Embed each new mnemonic alias
-                let mut mnemonic_embeddings: Vec<Vec<f32>> = Vec::new();
-                for mn in &input.add_mnemonics {
-                    mnemonic_embeddings.push(
-                        embedder.embed(mn).tool_context("embedding failed")?
-                    );
+                let mut ops = Vec::new();
+                if let Some(content) = &input.content {
+                    ops.push(Op::SetContent { target: title.clone(), content: content.clone() });
+                }
+                if let Some(text) = &input.append {
+                    ops.push(Op::Append { target: title.clone(), text: text.clone() });
+                }
+                if !input.add_tags.is_empty() || !input.remove_tags.is_empty() {
+                    ops.push(Op::Tags { target: title.clone(), add: input.add_tags.clone(), remove: input.remove_tags.clone() });
+                }
+                if let Some(new_title) = &input.new_mnemonic {
+                    let embedding = embedder.embed(new_title).tool_context("embedding failed")?;
+                    ops.push(Op::Rename { target: title.clone(), new_title: new_title.clone(), embedding });
+                }
+                for text in &input.add_mnemonics {
+                    let embedding = embedder.embed(text).tool_context("embedding failed")?;
+                    ops.push(Op::AddAlias { target: after.clone(), text: text.clone(), embedding });
+                }
+                for text in &input.remove_mnemonics {
+                    ops.push(Op::RemoveAlias { target: after.clone(), text: text.clone() });
+                }
+                if let Some(retire) = &input.retire {
+                    ops.push(Op::Retire { target: after.clone(), superseded_by: retire.superseded_by.clone() });
+                }
+                if input.restore {
+                    let embedding = embedder.embed(&after).tool_context("embedding failed")?;
+                    ops.push(Op::Restore { target: after.clone(), embedding });
                 }
                 drop(embedder);
 
                 let result = app.store.lock().await
-                    .edit_memory(
-                        &input.mnemonic,
-                        input.new_mnemonic.as_deref(),
-                        &input.add_tags,
-                        &input.remove_tags,
-                        new_embedding.as_deref(),
-                        &input.add_mnemonics,
-                        &input.remove_mnemonics,
-                        &mnemonic_embeddings,
-                    )
+                    .edit(&title, &after, &ops)
                     .tool_context("edit failed")?;
 
-                let mut output = if result.re_embedded {
+                let mut output = if let Some(retire) = &input.retire {
+                    match &retire.superseded_by {
+                        Some(s) => format!("Retired: \"{}\" (superseded by \"{s}\")", result.new_mnemonic),
+                        None => format!("Retired: \"{}\"", result.new_mnemonic),
+                    }
+                } else if input.restore {
+                    format!("Restored: \"{}\"", result.new_mnemonic)
+                } else if result.re_embedded {
                     format!("Renamed: \"{}\" -> \"{}\"", result.old_mnemonic, result.new_mnemonic)
                 } else {
                     format!("Updated: \"{}\"", result.old_mnemonic)
@@ -689,10 +937,12 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     McpRouter::new()
         .server_info("trivia", "0.1.0")
-        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\nUse `edit` to rename mnemonics that collide in recall. Use `merge` when two memories cover the same topic. Use `link` to create explicit relationships between distinct memories.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
+        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\n`recall` is a ranked search capped at 10 results. To enumerate a tag, use `list` (headlines, paginated); to read memories you already know, use `get` with their short ids (`#a1b2c3`, shown by list and recall). Any tool that takes a mnemonic also accepts a short id.\n\nWhen a memory is wrong or replaced, retire it with `edit` (`retire: {superseded_by: …}`); recall then hides it and points to its replacement. Use `edit` to rename mnemonics that collide in recall, or to replace or append to content. Use `merge` when two memories cover the same topic. Use `link` to create (or remove) explicit relationships between distinct memories.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
         .with_state(default_claims)
         .tool(memorize)
         .tool(recall)
+        .tool(list)
+        .tool(get)
         .tool(rate)
         .tool(link)
         .tool(merge)
