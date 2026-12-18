@@ -90,6 +90,7 @@ pub async fn serve(
     let api = Router::new()
         .route("/api/memories/merge", post(merge_memories))
         .route("/api/memories/{mnemonic}/rate", post(rate_memory))
+        .route("/api/memories/{mnemonic}/restore", post(restore_memory))
         .route("/api/memories", get(list_memories).post(create_memory))
         .route(
             "/api/memories/{mnemonic}",
@@ -251,10 +252,7 @@ async fn update_memory(
     drop(embedder);
 
     let store = state.store.lock().await;
-    if renaming {
-        store.rename_memory(&old_mnemonic, new_mnemonic, &embedding)?;
-    }
-    store.update_memory(new_mnemonic, &body.content, &body.tags, &embedding)?;
+    store.update_memory(&old_mnemonic, new_mnemonic, &body.content, &body.tags, &embedding)?;
 
     if renaming {
         Ok(axum::Json(serde_json::json!({"ok": true, "mnemonic": new_mnemonic})).into_response())
@@ -263,17 +261,46 @@ async fn update_memory(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct DeleteParams {
+    /// Delete permanently instead of retiring.
+    #[serde(default)]
+    purge: bool,
+    superseded_by: Option<String>,
+}
+
+/// Retires the memory; `?purge=true` deletes it permanently.
 async fn delete_memory(
     State(state): State<Arc<AppState>>,
     Path(mnemonic): Path<String>,
-) -> AppResult<impl IntoResponse> {
+    Query(params): Query<DeleteParams>,
+) -> AppResult<Response> {
     let store = state.store.lock().await;
-    let deleted = store.delete_memory(&mnemonic)?;
-    if deleted {
-        Ok(axum::Json(serde_json::json!({"ok": true})).into_response())
-    } else {
-        Ok(StatusCode::NOT_FOUND.into_response())
+    if store.get_memory_by_mnemonic(&mnemonic)?.is_none() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
     }
+    if params.purge {
+        store.delete_memory(&mnemonic)?;
+    } else {
+        store.retire(&mnemonic, params.superseded_by.as_deref())?;
+    }
+    Ok(axum::Json(serde_json::json!({"ok": true})).into_response())
+}
+
+async fn restore_memory(
+    State(state): State<Arc<AppState>>,
+    Path(mnemonic): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let title = {
+        let store = state.store.lock().await;
+        store
+            .get_memory_by_mnemonic(&mnemonic)?
+            .map(|m| m.mnemonic)
+            .ok_or_else(|| anyhow::anyhow!("memory not found: {mnemonic}"))?
+    };
+    let embedding = state.embedder.lock().await.embed(&title)?;
+    state.store.lock().await.restore(&mnemonic, &embedding)?;
+    Ok(axum::Json(serde_json::json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -378,7 +405,7 @@ async fn search_memories(
 
 async fn list_tags(State(state): State<Arc<AppState>>) -> AppResult<impl IntoResponse> {
     let store = state.store.lock().await;
-    let tags = store.list_tags()?;
+    let tags = store.list_tags(None)?;
     Ok(axum::Json(tags))
 }
 

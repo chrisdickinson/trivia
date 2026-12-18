@@ -1,0 +1,467 @@
+//! The single write path: every change to memories, mnemonics and links is an
+//! [`Op`], and [`MemoryStore::apply`] runs a list of them in one transaction.
+
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+use zerocopy::IntoBytes;
+
+use crate::store::{
+    AUTO_LINK_MAX_NEIGHBORS, AUTO_LINK_THRESHOLD, AUTO_MERGE_THRESHOLD, MemorizeNeighbor,
+    MemorizeResult, MemoryStore,
+};
+
+/// One write. Targets name a memory by title, alias or short id.
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// Create, or replace the content and tags of, the memory owning `mnemonic`.
+    /// With `auto_merge`, a near-duplicate neighbour is merged into it and nearby
+    /// memories are reported; without, they are only linked.
+    Memorize {
+        mnemonic: String,
+        content: String,
+        tags: Vec<String>,
+        embedding: Vec<f32>,
+        auto_merge: bool,
+    },
+    SetContent { target: String, content: String },
+    Append { target: String, text: String },
+    SetTags { target: String, tags: Vec<String> },
+    Tags { target: String, add: Vec<String>, remove: Vec<String> },
+    /// Change the title; `embedding` is of `new_title`.
+    Rename { target: String, new_title: String, embedding: Vec<f32> },
+    AddAlias { target: String, text: String, embedding: Vec<f32> },
+    RemoveAlias { target: String, text: String },
+    Link { source: String, target: String, link_type: String },
+    Unlink { source: String, target: String, link_type: String },
+    /// `keep` absorbs `discard`'s content, tags, aliases and links; `discard` is
+    /// retired as superseded by `keep`. `embedding` is of `keep`'s title.
+    Merge { keep: String, discard: String, embedding: Vec<f32> },
+    /// Hide from recall and list. Links and aliases stay.
+    Retire { target: String, superseded_by: Option<String> },
+    /// Undo `Retire`. `embedding` is of the title, in case its mnemonic was
+    /// absorbed by a merge.
+    Restore { target: String, embedding: Vec<f32> },
+}
+
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Memorized(MemorizeResult),
+    Done,
+}
+
+impl MemoryStore {
+    /// Apply `ops` in order, all or nothing.
+    pub fn apply(&self, ops: &[Op]) -> Result<Vec<Outcome>> {
+        let tx = self.conn().unchecked_transaction()?;
+        let out = apply_in(&tx, ops)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// Apply `ops` on a connection that is already inside a transaction.
+pub(crate) fn apply_in(conn: &Connection, ops: &[Op]) -> Result<Vec<Outcome>> {
+    ops.iter().map(|op| apply_op(conn, op)).collect()
+}
+
+fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
+    match op {
+        Op::Memorize { mnemonic, content, tags, embedding, auto_merge } => {
+            memorize(conn, mnemonic, content, tags, embedding, *auto_merge).map(Outcome::Memorized)
+        }
+        Op::SetContent { target, content } => {
+            let id = resolve(conn, target)?;
+            conn.execute(
+                "UPDATE memories SET content = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![content, id],
+            )?;
+            Ok(Outcome::Done)
+        }
+        Op::Append { target, text } => {
+            let id = resolve(conn, target)?;
+            conn.execute(
+                "UPDATE memories SET content = content || char(10) || char(10) || ?1,
+                    updated_at = datetime('now') WHERE id = ?2",
+                params![text, id],
+            )?;
+            Ok(Outcome::Done)
+        }
+        Op::SetTags { target, tags } => {
+            let id = resolve(conn, target)?;
+            write_tags(conn, id, tags)?;
+            Ok(Outcome::Done)
+        }
+        Op::Tags { target, add, remove } => {
+            let id = resolve(conn, target)?;
+            let mut tags = read_tags(conn, id)?;
+            for t in add {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+            tags.retain(|t| !remove.contains(t));
+            write_tags(conn, id, &tags)?;
+            Ok(Outcome::Done)
+        }
+        Op::Rename { target, new_title, embedding } => {
+            let id = resolve(conn, target)?;
+            rename(conn, id, new_title, embedding)?;
+            Ok(Outcome::Done)
+        }
+        Op::AddAlias { target, text, embedding } => {
+            let id = resolve(conn, target)?;
+            let mn_id = claim_mnemonic(conn, id, text, false)?;
+            set_mnemonic_vector(conn, mn_id, embedding)?;
+            Ok(Outcome::Done)
+        }
+        Op::RemoveAlias { target, text } => {
+            let id = resolve(conn, target)?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mnemonics WHERE memory_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if count <= 1 {
+                return Err(anyhow!("cannot remove the last mnemonic"));
+            }
+            let mn_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM mnemonics WHERE memory_id = ?1 AND text = ?2",
+                    params![id, text],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(mn_id) = mn_id {
+                // vec0 has no FK cascade
+                conn.execute("DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1", params![mn_id])?;
+                conn.execute("DELETE FROM mnemonics WHERE id = ?1", params![mn_id])?;
+            }
+            Ok(Outcome::Done)
+        }
+        Op::Link { source, target, link_type } => {
+            let s = resolve(conn, source).map_err(|_| anyhow!("source not found: {source}"))?;
+            let t = resolve(conn, target).map_err(|_| anyhow!("target not found: {target}"))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, ?3)",
+                params![s, t, link_type],
+            )?;
+            Ok(Outcome::Done)
+        }
+        Op::Unlink { source, target, link_type } => {
+            let s = resolve(conn, source).map_err(|_| anyhow!("source not found: {source}"))?;
+            let t = resolve(conn, target).map_err(|_| anyhow!("target not found: {target}"))?;
+            conn.execute(
+                "DELETE FROM memory_links WHERE source_id = ?1 AND target_id = ?2 AND link_type = ?3",
+                params![s, t, link_type],
+            )?;
+            Ok(Outcome::Done)
+        }
+        Op::Merge { keep, discard, embedding } => {
+            let keep_id = resolve(conn, keep)?;
+            let discard_id = resolve(conn, discard)?;
+            if keep_id == discard_id {
+                return Err(anyhow!("cannot merge a memory into itself"));
+            }
+            merge(conn, keep_id, discard_id)?;
+            let title: String =
+                conn.query_row("SELECT title FROM memories WHERE id = ?1", params![keep_id], |r| r.get(0))?;
+            let mn_id = claim_mnemonic(conn, keep_id, &title, false)?;
+            set_mnemonic_vector(conn, mn_id, embedding)?;
+            set_legacy_vector(conn, keep_id, embedding)?;
+            Ok(Outcome::Done)
+        }
+        Op::Retire { target, superseded_by } => {
+            let id = resolve(conn, target)?;
+            let successor = superseded_by
+                .as_deref()
+                .map(|s| resolve(conn, s).map_err(|_| anyhow!("successor not found: {s}")))
+                .transpose()?;
+            if successor == Some(id) {
+                return Err(anyhow!("a memory cannot supersede itself"));
+            }
+            retire(conn, id, successor)?;
+            Ok(Outcome::Done)
+        }
+        Op::Restore { target, embedding } => {
+            let id = resolve(conn, target)?;
+            conn.execute(
+                "UPDATE memories SET status = 'active', retired_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            let title: String =
+                conn.query_row("SELECT title FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+            // A merge moves the title mnemonic to the survivor; take it back.
+            let mn_id = claim_mnemonic(conn, id, &title, true)?;
+            set_mnemonic_vector(conn, mn_id, embedding)?;
+            Ok(Outcome::Done)
+        }
+    }
+}
+
+/// Memory id for a title, alias or short id (with or without a leading `#`).
+pub(crate) fn resolve(conn: &Connection, key: &str) -> Result<i64> {
+    let by = |sql: &str, k: &str| -> Result<Option<i64>> {
+        Ok(conn.query_row(sql, params![k], |r| r.get(0)).optional()?)
+    };
+    by("SELECT id FROM memories WHERE title = ?1", key)?
+        .or(by("SELECT memory_id FROM mnemonics WHERE text = ?1", key)?)
+        .or(by("SELECT id FROM memories WHERE sid = ?1", key.trim_start_matches('#'))?)
+        .ok_or_else(|| anyhow!("memory not found: {key}"))
+}
+
+fn read_tags(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let json: String = conn.query_row("SELECT tags FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+    Ok(serde_json::from_str(&json).unwrap_or_default())
+}
+
+fn write_tags(conn: &Connection, id: i64, tags: &[String]) -> Result<()> {
+    conn.execute(
+        "UPDATE memories SET tags = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![serde_json::to_string(tags)?, id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_mnemonic_vector(conn: &Connection, mn_id: i64, embedding: &[f32]) -> Result<()> {
+    conn.execute("DELETE FROM mnemonic_vectors WHERE mnemonic_id = ?1", params![mn_id])?;
+    conn.execute(
+        "INSERT INTO mnemonic_vectors (mnemonic_id, embedding) VALUES (?1, ?2)",
+        params![mn_id, embedding.as_bytes()],
+    )?;
+    Ok(())
+}
+
+/// `memory_vectors` predates aliases; kept current so older binaries still read it.
+pub(crate) fn set_legacy_vector(conn: &Connection, id: i64, embedding: &[f32]) -> Result<()> {
+    conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?1", params![id])?;
+    conn.execute(
+        "INSERT INTO memory_vectors (memory_id, embedding) VALUES (?1, ?2)",
+        params![id, embedding.as_bytes()],
+    )?;
+    Ok(())
+}
+
+/// Attach mnemonic `text` to memory `id`, returning its row id. A mnemonic owned
+/// by another memory is an error unless `steal`.
+pub(crate) fn claim_mnemonic(conn: &Connection, id: i64, text: &str, steal: bool) -> Result<i64> {
+    let existing: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, memory_id FROM mnemonics WHERE text = ?1",
+            params![text],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((mn_id, owner)) if owner == id => Ok(mn_id),
+        Some((mn_id, _)) if steal => {
+            conn.execute("UPDATE mnemonics SET memory_id = ?1 WHERE id = ?2", params![id, mn_id])?;
+            Ok(mn_id)
+        }
+        Some(_) => Err(anyhow!("mnemonic already belongs to another memory: {text}")),
+        None => {
+            conn.execute("INSERT INTO mnemonics (memory_id, text) VALUES (?1, ?2)", params![id, text])?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+}
+
+/// Give memory `id` the shortest unused prefix (6+ hex digits) of its uuid.
+pub(crate) fn assign_sid(conn: &Connection, id: i64) -> Result<()> {
+    let uuid: String = conn.query_row("SELECT uuid FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+    let hex: String = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
+    for len in 6..=hex.len() {
+        let sid = &hex[..len];
+        let taken: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE sid = ?1 AND id != ?2)",
+            params![sid, id],
+            |r| r.get(0),
+        )?;
+        if !taken {
+            conn.execute("UPDATE memories SET sid = ?1 WHERE id = ?2", params![sid, id])?;
+            return Ok(());
+        }
+    }
+    Err(anyhow!("no free short id for uuid {uuid}"))
+}
+
+/// Insert a memory row with a fresh uuid and short id; returns its id.
+pub(crate) fn insert_memory(conn: &Connection, title: &str, content: &str, tags: &[String]) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO memories (mnemonic, title, content, tags, uuid) VALUES (?1, ?1, ?2, ?3, ?4)",
+        params![title, content, serde_json::to_string(tags)?, Uuid::new_v4().to_string()],
+    )?;
+    let id = conn.last_insert_rowid();
+    assign_sid(conn, id)?;
+    Ok(id)
+}
+
+fn retire(conn: &Connection, id: i64, successor: Option<i64>) -> Result<()> {
+    conn.execute(
+        "UPDATE memories SET status = 'retired', retired_at = COALESCE(retired_at, datetime('now'))
+         WHERE id = ?1",
+        params![id],
+    )?;
+    if let Some(s) = successor {
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, 'supersedes')",
+            params![s, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn rename(conn: &Connection, id: i64, new_title: &str, embedding: &[f32]) -> Result<()> {
+    let old_title: String = conn.query_row("SELECT title FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+    if old_title == new_title {
+        return Ok(());
+    }
+    let conflict: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE (title = ?1 OR mnemonic = ?1) AND id != ?2)",
+        params![new_title, id],
+        |r| r.get(0),
+    )?;
+    if conflict {
+        return Err(anyhow!("title already exists: {new_title}"));
+    }
+    conn.execute(
+        "UPDATE memories SET title = ?1, mnemonic = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![new_title, id],
+    )?;
+    // The old title's mnemonic row becomes the new title's.
+    conn.execute(
+        "UPDATE mnemonics SET text = ?1 WHERE memory_id = ?2 AND text = ?3",
+        params![new_title, id, old_title],
+    )?;
+    let mn_id = claim_mnemonic(conn, id, new_title, false)?;
+    set_mnemonic_vector(conn, mn_id, embedding)?;
+    set_legacy_vector(conn, id, embedding)?;
+    Ok(())
+}
+
+/// `keep` absorbs `discard`; `discard` is retired, superseded by `keep`.
+fn merge(conn: &Connection, keep: i64, discard: i64) -> Result<()> {
+    let row = |id: i64| -> Result<(String, Vec<String>)> {
+        let (content, tags): (String, String) = conn.query_row(
+            "SELECT content, tags FROM memories WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((content, serde_json::from_str(&tags).unwrap_or_default()))
+    };
+    let (keep_content, mut tags) = row(keep)?;
+    let (discard_content, discard_tags) = row(discard)?;
+    let content = format!("{keep_content}\n\n{discard_content}");
+    for t in discard_tags {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    conn.execute(
+        "UPDATE memories SET content = ?1, tags = ?2, updated_at = datetime('now') WHERE id = ?3",
+        params![content, serde_json::to_string(&tags)?, keep],
+    )?;
+    // Aliases (vectors are keyed by mnemonic row, so they move with it).
+    conn.execute("UPDATE mnemonics SET memory_id = ?1 WHERE memory_id = ?2", params![keep, discard])?;
+    // Links, dropping any that would duplicate or point at itself.
+    conn.execute("UPDATE OR IGNORE memory_links SET source_id = ?1 WHERE source_id = ?2", params![keep, discard])?;
+    conn.execute("UPDATE OR IGNORE memory_links SET target_id = ?1 WHERE target_id = ?2", params![keep, discard])?;
+    conn.execute(
+        "DELETE FROM memory_links WHERE source_id = target_id OR source_id = ?1 OR target_id = ?1",
+        params![discard],
+    )?;
+    conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?1", params![discard])?;
+    retire(conn, discard, Some(keep))
+}
+
+fn memorize(
+    conn: &Connection,
+    mnemonic: &str,
+    content: &str,
+    tags: &[String],
+    embedding: &[f32],
+    auto_merge: bool,
+) -> Result<MemorizeResult> {
+    let tags_json = serde_json::to_string(tags)?;
+    let existing: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT m.id, m.status FROM mnemonics mn JOIN memories m ON m.id = mn.memory_id
+             WHERE mn.text = ?1
+             UNION ALL
+             SELECT id, status FROM memories WHERE mnemonic = ?1 OR title = ?1
+             LIMIT 1",
+            params![mnemonic],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let (memory_id, restored) = match existing {
+        Some((id, status)) => {
+            // Writing to a retired memory brings it back.
+            conn.execute(
+                "UPDATE memories SET content = ?1, tags = ?2, status = 'active', retired_at = NULL,
+                    updated_at = datetime('now') WHERE id = ?3",
+                params![content, tags_json, id],
+            )?;
+            (id, status == "retired")
+        }
+        None => (insert_memory(conn, mnemonic, content, tags)?, false),
+    };
+    let mn_id = claim_mnemonic(conn, memory_id, mnemonic, false)?;
+    set_mnemonic_vector(conn, mn_id, embedding)?;
+    set_legacy_vector(conn, memory_id, embedding)?;
+
+    // Nearest active memories by any mnemonic, best distance per memory.
+    let neighbors: Vec<(i64, f64, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT mn.memory_id, v.distance, m.title, m.tags
+             FROM mnemonic_vectors v
+             JOIN mnemonics mn ON mn.id = v.mnemonic_id
+             JOIN memories m ON m.id = mn.memory_id
+             WHERE v.embedding MATCH ?1 AND v.k = ?2 AND m.status = 'active'
+             ORDER BY v.distance",
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        stmt.query_map(params![embedding.as_bytes(), (AUTO_LINK_MAX_NEIGHBORS + 1) * 3], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(mid, ..)| *mid != memory_id && seen.insert(*mid))
+        .collect()
+    };
+
+    let close: Vec<_> = neighbors.iter().filter(|(_, d, ..)| *d < AUTO_LINK_THRESHOLD).collect();
+    let reported = if auto_merge {
+        close
+            .iter()
+            .map(|(_, d, title, tags)| MemorizeNeighbor {
+                mnemonic: title.clone(),
+                distance: *d,
+                tags: serde_json::from_str(tags).unwrap_or_default(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let merge_with = close.iter().find(|(_, d, ..)| auto_merge && *d < AUTO_MERGE_THRESHOLD);
+    let merged_with = match merge_with {
+        Some((old_id, _, old_title, _)) => {
+            merge(conn, memory_id, *old_id)?;
+            Some(old_title.clone())
+        }
+        None => {
+            for (neighbor, ..) in &close {
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, 'related')",
+                    params![memory_id, neighbor],
+                )?;
+            }
+            None
+        }
+    };
+
+    let id: String = conn.query_row("SELECT sid FROM memories WHERE id = ?1", params![memory_id], |r| r.get(0))?;
+    Ok(MemorizeResult { id, merged_with, neighbors: reported, restored })
+}

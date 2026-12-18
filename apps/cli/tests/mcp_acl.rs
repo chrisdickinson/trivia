@@ -394,7 +394,7 @@ async fn query_tools_are_marked_read_only() {
             .unwrap_or_else(|| panic!("tool {name} not listed"))["annotations"]
     };
 
-    for name in ["recall", "list-tags"] {
+    for name in ["recall", "list-tags", "list", "get"] {
         assert_eq!(
             annotations(name)["readOnlyHint"],
             json!(true),
@@ -406,4 +406,48 @@ async fn query_tools_are_marked_read_only() {
         json!(true),
         "memorize must not claim to be read-only"
     );
+}
+
+#[tokio::test]
+async fn read_only_share_filters_list_and_get() {
+    let (app, store) = test_app(Acl::parse("test:read,*:none").unwrap());
+    seed(&store).await;
+    let sid = init(&app).await;
+
+    let resp = call_tool(&app, &sid, "list", json!({"tag": "*"})).await;
+    assert!(!is_error(&resp), "list failed: {resp}");
+    let text = result_text(&resp);
+    assert!(text.contains("test fact"));
+    assert!(!text.contains("private fact"), "list leaked: {text}");
+
+    let resp = call_tool(&app, &sid, "get", json!({"ids": ["test fact", "private fact"]})).await;
+    let text = result_text(&resp);
+    assert!(text.contains("hello world"));
+    assert!(!text.contains("secret stuff"), "get leaked: {text}");
+}
+
+#[tokio::test]
+async fn edit_retire_hides_from_recall_and_get_forwards() {
+    let (app, store) = test_app(Acl::open());
+    seed(&store).await;
+    let sid = init(&app).await;
+
+    let resp = call_tool(
+        &app,
+        &sid,
+        "edit",
+        json!({"mnemonic": "private fact", "retire": {"superseded_by": "project fact"}}),
+    )
+    .await;
+    assert!(!is_error(&resp), "retire failed: {resp}");
+
+    let resp = call_tool(&app, &sid, "list", json!({"tag": "*"})).await;
+    assert!(!result_text(&resp).contains("private fact"));
+
+    let resp = call_tool(&app, &sid, "get", json!({"ids": ["private fact"]})).await;
+    let text = result_text(&resp);
+    assert!(text.contains("[project fact]") && text.contains("requested [private fact]"), "{text}");
+
+    let resp = call_tool(&app, &sid, "link", json!({"source": "project fact", "target": "private fact", "link_type": "supersedes", "remove": true})).await;
+    assert!(!is_error(&resp), "unlink failed: {resp}");
 }

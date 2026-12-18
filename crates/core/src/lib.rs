@@ -1,4 +1,5 @@
 pub mod auth_store;
+pub mod changeset;
 pub mod config;
 pub mod embedder;
 pub mod export;
@@ -7,8 +8,10 @@ pub mod store;
 pub use auth_store::{OAuthClient, OAuthProvider, Session, TokenPair, User, UserIdentity};
 pub use config::TriviaConfig;
 pub use embedder::Embedder;
-pub use export::ImportResult;
+pub use export::{ImportOptions, ImportResult};
+pub use changeset::{Op, Outcome};
 pub use store::{
-    EditResult, Memory, MemoryLink, MemoryStore, MemorizeNeighbor, MemorizeResult,
-    MergeCandidate, MemorySummary, ScoringConfig, TagCount,
+    EditResult, Got, Headline, ListOptions, ListPage, Memory, MemoryLink, MemoryStore,
+    MemorizeNeighbor, MemorizeResult, MergeCandidate, MemorySummary, RecallOptions, Recalled,
+    ScoringConfig, Status, Superseded, TagCount, TagGroup,
 };
