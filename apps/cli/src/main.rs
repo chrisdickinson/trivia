@@ -267,8 +267,8 @@ fn main() -> Result<()> {
                     );
                     println!(
                         "   created: {} | updated: {} | recalled: {} times",
-                        mem.created_at.format("%Y-%m-%dT%H:%M:%SZ"),
-                        mem.updated_at.format("%Y-%m-%dT%H:%M:%SZ"),
+                        mem.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        mem.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         mem.recall_count,
                     );
                     if !mem.tags.is_empty() {

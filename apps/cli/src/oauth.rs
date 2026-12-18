@@ -313,7 +313,7 @@ async fn token_exchange(
             }
 
             let pair = store.create_token_pair(&auth_code.client_id, auth_code.user_id)?;
-            let expires_in = (pair.expires_at - chrono::Utc::now()).num_seconds();
+            let expires_in = pair.expires_at.duration_since(jiff::Timestamp::now()).as_secs();
 
             Ok(axum::Json(TokenResponse {
                 access_token: pair.access_token,
@@ -338,7 +338,7 @@ async fn token_exchange(
 
             // Issue new pair
             let pair = store.create_token_pair(&client_id, user.id)?;
-            let expires_in = (pair.expires_at - chrono::Utc::now()).num_seconds();
+            let expires_in = pair.expires_at.duration_since(jiff::Timestamp::now()).as_secs();
 
             Ok(axum::Json(TokenResponse {
                 access_token: pair.access_token,
