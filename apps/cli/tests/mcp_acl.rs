@@ -184,6 +184,33 @@ async fn open_acl_memorize_and_recall() {
 }
 
 #[tokio::test]
+async fn memorize_many_links_and_tag_roots() {
+    let (app, store) = test_app(Acl::open());
+    let sid = init(&app).await;
+
+    let root = "investigation of the billing outage";
+    let resp = call_tool(&app, &sid, "memorize", json!({"mnemonic": root, "content": "root", "tags": ["inv/billing"]})).await;
+    assert!(!is_error(&resp), "{resp}");
+    let resp = call_tool(&app, &sid, "edit", json!({"mnemonic": root, "root_of": "inv/billing"})).await;
+    assert!(result_text(&resp).contains("Root of tag: inv/billing"), "{resp}");
+
+    let resp = call_tool(&app, &sid, "memorize_many", json!({"memories": [
+        {"mnemonic": "kafka consumer lag metrics", "content": "lag spiked", "tags": ["inv/billing"]},
+        {"mnemonic": "postgres vacuum schedule", "content": "nightly", "links": [{"target": "kafka consumer lag metrics"}]},
+    ]})).await;
+    let text = result_text(&resp);
+    assert!(!is_error(&resp), "{resp}");
+    assert!(text.contains(&format!("Linked derived_from: {root} (tag root)")), "{text}");
+    assert!(text.contains("Linked derived_from: kafka consumer lag metrics"), "{text}");
+
+    let resp = call_tool(&app, &sid, "memorize_many", json!({"memories": [
+        {"mnemonic": "redis eviction policy", "content": "allkeys-lru", "links": [{"target": "no such memory"}]},
+    ]})).await;
+    assert!(is_error(&resp), "{resp}");
+    assert!(store.lock().await.get_memory_by_mnemonic("redis eviction policy").unwrap().is_none());
+}
+
+#[tokio::test]
 async fn read_only_share_filters_recall() {
     let (app, store) = test_app(Acl::parse("test:read,*:none").unwrap());
     seed(&store).await;

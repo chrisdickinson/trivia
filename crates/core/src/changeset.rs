@@ -42,6 +42,11 @@ pub enum Op {
     /// Undo `Retire`. `embedding` is of the title, in case its mnemonic was
     /// absorbed by a merge.
     Restore { target: String, embedding: Vec<f32> },
+    /// Make `target` the root of `tag`, taking it from any previous root, or
+    /// with `None` stop it being one. Every active memory carrying the tag, or
+    /// a tag below it, is linked `derived_from` the root, now and whenever its
+    /// tags are written.
+    SetRoot { target: String, tag: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +95,7 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
         Op::SetTags { target, tags } => {
             let id = resolve(conn, target)?;
             write_tags(conn, id, tags)?;
+            link_roots(conn, id)?;
             Ok(Outcome::Done)
         }
         Op::Tags { target, add, remove } => {
@@ -102,6 +108,7 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
             }
             tags.retain(|t| !remove.contains(t));
             write_tags(conn, id, &tags)?;
+            link_roots(conn, id)?;
             Ok(Outcome::Done)
         }
         Op::Rename { target, new_title, embedding } => {
@@ -196,7 +203,50 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
             set_mnemonic_vector(conn, mn_id, embedding)?;
             Ok(Outcome::Done)
         }
+        Op::SetRoot { target, tag } => {
+            let id = resolve(conn, target)?;
+            if let Some(tag) = tag {
+                conn.execute("UPDATE memories SET root_of = NULL WHERE root_of = ?1", params![tag])?;
+            }
+            conn.execute("UPDATE memories SET root_of = ?1 WHERE id = ?2", params![tag, id])?;
+            if tag.is_some() {
+                conn.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
+                         SELECT DISTINCT m.id, r.id, 'derived_from' FROM memories r, memories m, json_each(m.tags) t
+                         WHERE r.id = ?1 AND m.id != r.id AND m.status = 'active' AND {UNDER_ROOT}"
+                    ),
+                    params![id],
+                )?;
+            }
+            Ok(Outcome::Done)
+        }
     }
+}
+
+/// `t.value` is root `r`'s tag or a tag below it.
+const UNDER_ROOT: &str = "(t.value = r.root_of
+    OR substr(t.value, 1, length(r.root_of) + 1) IN (r.root_of || '/', r.root_of || ':'))";
+
+/// Link memory `id` `derived_from` the root of each of its tags; returns the
+/// roots' titles.
+fn link_roots(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let roots: Vec<(i64, String)> = conn
+        .prepare(&format!(
+            "SELECT DISTINCT r.id, r.title FROM memories m, json_each(m.tags) t, memories r
+             WHERE m.id = ?1 AND r.root_of IS NOT NULL AND r.id != m.id AND r.status = 'active'
+               AND {UNDER_ROOT}
+             ORDER BY r.title"
+        ))?
+        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (root, _) in &roots {
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, 'derived_from')",
+            params![id, root],
+        )?;
+    }
+    Ok(roots.into_iter().map(|(_, title)| title).collect())
 }
 
 /// Memory id for a title, alias or short id (with or without a leading `#`).
@@ -462,6 +512,91 @@ fn memorize(
         }
     };
 
+    let roots = link_roots(conn, memory_id)?;
     let id: String = conn.query_row("SELECT sid FROM memories WHERE id = ?1", params![memory_id], |r| r.get(0))?;
-    Ok(MemorizeResult { id, merged_with, neighbors: reported, restored })
+    Ok(MemorizeResult { id, merged_with, neighbors: reported, restored, roots })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unit vector along axis `i`: every pair is far apart, so nothing auto-links.
+    fn axis(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 384];
+        v[i] = 1.0;
+        v
+    }
+
+    fn memorize(mnemonic: &str, tags: &[&str], i: usize) -> Op {
+        Op::Memorize {
+            mnemonic: mnemonic.into(),
+            content: mnemonic.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            embedding: axis(i),
+            auto_merge: true,
+        }
+    }
+
+    fn derived_from(store: &MemoryStore, key: &str) -> Result<Vec<String>> {
+        Ok(store
+            .get_links(key)?
+            .into_iter()
+            .filter(|l| l.link_type == "derived_from" && l.source_mnemonic == key)
+            .map(|l| l.target_mnemonic)
+            .collect())
+    }
+
+    #[test]
+    fn tag_root_links_tagged_memories() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.apply(&[memorize("before", &["inv/a"], 0), memorize("root", &["inv"], 1)])?;
+        store.set_root("root", Some("inv"))?;
+        assert_eq!(derived_from(&store, "before")?, ["root"], "declaring a root links existing memories");
+        assert!(derived_from(&store, "root")?.is_empty(), "a root does not link to itself");
+
+        let out = store.apply(&[
+            memorize("below", &["inv:b"], 2),
+            memorize("sibling", &["invx"], 3),
+            Op::Tags { target: "sibling".into(), add: vec![], remove: vec![] },
+        ])?;
+        let Outcome::Memorized(r) = &out[0] else { panic!() };
+        assert_eq!(r.roots, ["root"]);
+        assert!(derived_from(&store, "sibling")?.is_empty(), "invx is not below inv");
+
+        store.apply(&[Op::Tags { target: "sibling".into(), add: vec!["inv".into()], remove: vec![] }])?;
+        assert_eq!(derived_from(&store, "sibling")?, ["root"], "adding the tag links");
+
+        // A new root takes the tag; existing edges stay.
+        store.apply(&[memorize("root2", &[], 4)])?;
+        store.set_root("root2", Some("inv"))?;
+        store.apply(&[memorize("late", &["inv"], 5)])?;
+        assert_eq!(derived_from(&store, "late")?, ["root2"]);
+        assert_eq!(derived_from(&store, "below")?, ["root", "root2"]);
+
+        store.set_root("root2", None)?;
+        store.apply(&[memorize("orphan", &["inv"], 6)])?;
+        assert!(derived_from(&store, "orphan")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn memorize_with_links_is_atomic() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.apply(&[memorize("target", &[], 0)])?;
+        let link = |source: &str, target: &str| Op::Link {
+            source: source.into(),
+            target: target.into(),
+            link_type: "derived_from".into(),
+        };
+
+        store.apply(&[memorize("a", &[], 1), link("a", "target"), memorize("b", &[], 2), link("b", "a")])?;
+        assert_eq!(derived_from(&store, "a")?, ["target"]);
+        assert_eq!(derived_from(&store, "b")?, ["a"]);
+
+        let err = store.apply(&[memorize("c", &[], 3), link("c", "no such memory")]).unwrap_err();
+        assert!(err.to_string().contains("target not found: no such memory"));
+        assert!(store.get_memory_by_mnemonic("c")?.is_none(), "a failed link rolls back the memorize");
+        Ok(())
+    }
 }

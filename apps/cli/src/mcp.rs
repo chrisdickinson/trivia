@@ -10,7 +10,7 @@ use tower_mcp::oauth::token::TokenClaims;
 use tower_mcp::transport::stdio::StdioTransport;
 use tower_mcp::{CallToolResult, McpRouter, ToolBuilder};
 use trivia_core::{
-    Embedder, Got, ListOptions, ListPage, Memory, MemoryStore, MemorizeResult, Op, RecallOptions,
+    Embedder, Got, ListOptions, ListPage, Memory, MemoryStore, MemorizeResult, Op, Outcome, RecallOptions,
     Status, Superseded, TriviaConfig,
 };
 
@@ -30,9 +30,31 @@ struct MemorizeInput {
     mnemonic: String,
     /// The fact or context to remember
     content: String,
-    /// Optional categorization tags
+    /// Optional categorization tags. A tag with a root memory (see `edit`'s `root_of`) links this memory `derived_from` the root.
     #[serde(default)]
     tags: Vec<String>,
+    /// Links from this memory to others, created in the same write
+    #[serde(default)]
+    links: Vec<LinkSpec>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LinkSpec {
+    /// Mnemonic or short id of the memory to link to
+    target: String,
+    /// "derived_from" (default), "related" or "supersedes"
+    #[serde(default = "derived_from")]
+    link_type: String,
+}
+
+fn derived_from() -> String {
+    "derived_from".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MemorizeManyInput {
+    /// Memories to write, in order; a link may target one written earlier in the list
+    memories: Vec<MemorizeInput>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -125,6 +147,8 @@ struct EditInput {
     /// Mnemonic aliases to remove
     #[serde(default)]
     remove_mnemonics: Vec<String>,
+    /// Make this memory the root of a tag: every memory with that tag, or a tag below it, is linked `derived_from` it, now and on later writes. Takes the tag from any previous root. "" stops this memory being a root.
+    root_of: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -173,14 +197,20 @@ struct LinkInput {
     remove: bool,
 }
 
-fn format_memorize_response(mnemonic: &str, result: &MemorizeResult) -> String {
+fn format_memorize_response(input: &MemorizeInput, result: &MemorizeResult) -> String {
     let mut output = if let Some(ref merged) = result.merged_with {
         format!("Memorized #{} and merged with: {merged}", result.id)
     } else {
-        format!("Memorized: {mnemonic} #{}", result.id)
+        format!("Memorized: {} #{}", input.mnemonic, result.id)
     };
     if result.restored {
         output.push_str("\n(This mnemonic named a retired memory; it is active again.)");
+    }
+    for root in &result.roots {
+        output.push_str(&format!("\nLinked derived_from: {root} (tag root)"));
+    }
+    for l in &input.links {
+        output.push_str(&format!("\nLinked {}: {}", l.link_type, l.target));
     }
 
     if !result.neighbors.is_empty() {
@@ -379,6 +409,63 @@ fn format_got(got: &[Got]) -> String {
 }
 
 /// Helper: look up a memory's tags by mnemonic. Returns None if not found.
+/// Memorize `inputs` and their links in one transaction.
+async fn memorize_all(app: &AppState, claims: &TokenClaims, inputs: &[MemorizeInput]) -> Result<String> {
+    let (acl, username) = acl_from_claims(claims, &app.acl);
+    let user_tag = username.map(|name| format!("@{name}"));
+    let mut ops = Vec::new();
+    let mut embedder = app.embedder.lock().await;
+    for input in inputs {
+        let mut tags = TriviaConfig::merge_tags(&app.config.memorize.tags, &input.tags);
+        if let Some(t) = &user_tag
+            && !tags.contains(t)
+        {
+            tags.push(t.clone());
+        }
+        // ACL: at least one tag must grant update
+        if !acl.is_open() && !acl.check_update(&tags) {
+            anyhow::bail!("access denied for {}: your permissions are [{acl}] which do not grant update access", input.mnemonic);
+        }
+        ops.push(Op::Memorize {
+            mnemonic: input.mnemonic.clone(),
+            content: input.content.clone(),
+            embedding: embedder.embed(&input.mnemonic)?,
+            tags,
+            // Shared access gets no auto-merge and no neighbour report.
+            auto_merge: acl.is_open(),
+        });
+        ops.extend(input.links.iter().map(|l| Op::Link {
+            source: input.mnemonic.clone(),
+            target: l.target.clone(),
+            link_type: l.link_type.clone(),
+        }));
+    }
+    drop(embedder);
+
+    // ACL: an existing link target must grant update
+    if !acl.is_open() {
+        for l in inputs.iter().flat_map(|i| &i.links) {
+            if let Some(tags) = memory_tags(&app.store, &l.target).await?
+                && !acl.check_update(&tags)
+            {
+                anyhow::bail!("access denied for link target {}: your permissions are [{acl}] which do not grant update access", l.target);
+            }
+        }
+    }
+
+    let outcomes = app.store.lock().await.apply(&ops)?;
+    let results = outcomes.iter().filter_map(|o| match o {
+        Outcome::Memorized(r) => Some(r),
+        Outcome::Done => None,
+    });
+    Ok(inputs
+        .iter()
+        .zip(results)
+        .map(|(input, r)| format_memorize_response(input, r))
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
 async fn memory_tags(store: &Arc<Mutex<MemoryStore>>, mnemonic: &str) -> Result<Option<Vec<String>>> {
     let s = store.lock().await;
     match s.get_memory_by_mnemonic(mnemonic)? {
@@ -415,39 +502,30 @@ pub async fn serve(store: MemoryStore, embedder: Embedder, config: TriviaConfig)
 fn build_router(state: Arc<AppState>) -> McpRouter {
     let s = state.clone();
     let memorize = ToolBuilder::new("memorize")
-        .description("Store a fact or context for later recall. Use a mnemonic (file path, concept, phrase) plus the content to remember. Good examples include \"project design\"; \"feedback on src/files/foo.rs\"; \"implementation of the Frobnicator Component\". You're looking to capture what the memory was about with the mnemonic rather than the content of the memory. Mnemonics that are very similar to existing ones may be auto-merged. The response will note nearby memories and warn about close collisions.")
+        .description("Store a fact or context for later recall. Use a mnemonic (file path, concept, phrase) plus the content to remember. Good examples include \"project design\"; \"feedback on src/files/foo.rs\"; \"implementation of the Frobnicator Component\". You're looking to capture what the memory was about with the mnemonic rather than the content of the memory. Mnemonics that are very similar to existing ones may be auto-merged. The response will note nearby memories and warn about close collisions. Pass `links` to link the new memory in the same write; to save several at once, use `memorize_many`.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
              Extension(claims): Extension<TokenClaims>,
              Json(input): Json<MemorizeInput>| async move {
-                let (acl, username) = acl_from_claims(&claims, &app.acl);
-                let mut tags = TriviaConfig::merge_tags(&app.config.memorize.tags, &input.tags);
-
-                // Auto-tag with @username when authenticated
-                if let Some(ref name) = username {
-                    let user_tag = format!("@{name}");
-                    if !tags.contains(&user_tag) {
-                        tags.push(user_tag);
-                    }
-                }
-
-                // ACL: at least one tag must grant update
-                if !acl.is_open() && !acl.check_update(&tags) {
-                    return Err(anyhow::anyhow!(
-                        "access denied: your permissions are [{}] which do not grant update access",
-                        acl
-                    ))
-                    .tool_context("memorize denied");
-                }
-
-                let skip_merge = !acl.is_open();
-                let embedding = app.embedder.lock().await.embed(&input.mnemonic)
-                    .tool_context("embedding failed")?;
-                let result = app.store.lock().await
-                    .memorize_with_options(&input.mnemonic, &input.content, &tags, &embedding, skip_merge)
+                let out = memorize_all(&app, &claims, std::slice::from_ref(&input)).await
                     .tool_context("memorize failed")?;
-                Ok(CallToolResult::text(format_memorize_response(&input.mnemonic, &result)))
+                Ok(CallToolResult::text(out))
+            },
+        )
+        .build();
+
+    let s = state.clone();
+    let memorize_many = ToolBuilder::new("memorize_many")
+        .description("Memorize several facts in one call, each with its own tags and links, all or nothing. Use it to save the findings of a research pass together. Links may target memories written earlier in the same call.")
+        .extractor_handler(
+            s,
+            |State(app): State<Arc<AppState>>,
+             Extension(claims): Extension<TokenClaims>,
+             Json(input): Json<MemorizeManyInput>| async move {
+                let out = memorize_all(&app, &claims, &input.memories).await
+                    .tool_context("memorize_many failed")?;
+                Ok(CallToolResult::text(out))
             },
         )
         .build();
@@ -803,7 +881,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let edit = ToolBuilder::new("edit")
-        .description("Edit an existing memory, named by mnemonic or short id: replace or append to its content, rename it, change tags or aliases, or retire/restore it. All changes in one call apply together or not at all. Retire a memory that is wrong or replaced (`retire: {}` or `retire: {superseded_by: \"…\"}`): it disappears from recall and list, and lookups of it forward to its replacement. There is no delete. Renaming re-embeds the memory; each alias gets its own embedding for recall.")
+        .description("Edit an existing memory, named by mnemonic or short id: replace or append to its content, rename it, change tags or aliases, retire/restore it, or make it the root of a tag (`root_of`). All changes in one call apply together or not at all. Retire a memory that is wrong or replaced (`retire: {}` or `retire: {superseded_by: \"…\"}`): it disappears from recall and list, and lookups of it forward to its replacement. There is no delete. Renaming re-embeds the memory; each alias gets its own embedding for recall.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
@@ -812,8 +890,9 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                 let (acl, _username) = acl_from_claims(&claims, &app.acl);
                 if input.new_mnemonic.is_none() && input.add_tags.is_empty() && input.remove_tags.is_empty()
                     && input.add_mnemonics.is_empty() && input.remove_mnemonics.is_empty()
-                    && input.content.is_none() && input.append.is_none() && input.retire.is_none() && !input.restore {
-                    return Err(anyhow::anyhow!("provide at least one of: content, append, new_mnemonic, add_tags, remove_tags, add_mnemonics, remove_mnemonics, retire, restore"))
+                    && input.content.is_none() && input.append.is_none() && input.retire.is_none() && !input.restore
+                    && input.root_of.is_none() {
+                    return Err(anyhow::anyhow!("provide at least one of: content, append, new_mnemonic, add_tags, remove_tags, add_mnemonics, remove_mnemonics, retire, restore, root_of"))
                         .tool_context("edit failed");
                 }
                 if input.retire.is_some() && input.restore {
@@ -873,6 +952,9 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                     let embedding = embedder.embed(&after).tool_context("embedding failed")?;
                     ops.push(Op::Restore { target: after.clone(), embedding });
                 }
+                if let Some(tag) = &input.root_of {
+                    ops.push(Op::SetRoot { target: after.clone(), tag: (!tag.is_empty()).then(|| tag.clone()) });
+                }
                 drop(embedder);
 
                 let result = app.store.lock().await
@@ -896,6 +978,11 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                 }
                 if result.mnemonics.len() > 1 {
                     output.push_str(&format!("\nMnemonics: [{}]", result.mnemonics.join(", ")));
+                }
+                match input.root_of.as_deref() {
+                    Some("") => output.push_str("\nNo longer a tag root"),
+                    Some(tag) => output.push_str(&format!("\nRoot of tag: {tag}")),
+                    None => {}
                 }
                 Ok(CallToolResult::text(output))
             },
@@ -944,9 +1031,10 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     McpRouter::new()
         .server_info("trivia", "0.1.0")
-        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\n`recall` is a ranked search capped at 10 results. To enumerate a tag, use `list` (headlines, paginated); to read memories you already know, use `get` with their short ids (`#a1b2c3`, shown by list and recall). Any tool that takes a mnemonic also accepts a short id.\n\nWhen a memory is wrong or replaced, retire it with `edit` (`retire: {superseded_by: …}`); recall then hides it and points to its replacement. Use `edit` to rename mnemonics that collide in recall, or to replace or append to content. Use `merge` when two memories cover the same topic. Use `link` to create (or remove) explicit relationships between distinct memories.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
+        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\n`recall` is a ranked search capped at 10 results. To enumerate a tag, use `list` (headlines, paginated); to read memories you already know, use `get` with their short ids (`#a1b2c3`, shown by list and recall). Any tool that takes a mnemonic also accepts a short id.\n\nWhen a memory is wrong or replaced, retire it with `edit` (`retire: {superseded_by: …}`); recall then hides it and points to its replacement. Use `edit` to rename mnemonics that collide in recall, or to replace or append to content. Use `merge` when two memories cover the same topic. Use `link` to create (or remove) explicit relationships between distinct memories; when the links are known at write time, pass them to `memorize` instead, and save several memories at once with `memorize_many`. A memory made the root of a tag (`edit` with `root_of`) gets a `derived_from` link from every memory with that tag.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
         .with_state(default_claims)
         .tool(memorize)
+        .tool(memorize_many)
         .tool(recall)
         .tool(list)
         .tool(get)
