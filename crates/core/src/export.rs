@@ -24,6 +24,9 @@ struct Frontmatter {
     /// `retired`, or absent for active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    /// Tag this memory is the root of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<ExportLink>,
     // Stats — all serde-defaulted so exports written before this field set
@@ -114,6 +117,7 @@ struct ExportRow {
     useful_count: i64,
     not_useful_count: i64,
     status: String,
+    root_of: Option<String>,
 }
 
 struct ExportLinkRow {
@@ -127,7 +131,7 @@ struct ExportLinkRow {
 /// list works for both the tag-filtered (`json_each`) and full-table queries.
 const EXPORT_COLS: &str = "m.id, m.uuid, m.title, m.content, m.tags, \
     m.created_at, m.updated_at, m.recall_count, m.last_recalled_at, \
-    m.useful_count, m.not_useful_count, m.status";
+    m.useful_count, m.not_useful_count, m.status, m.root_of";
 
 fn map_export_row(row: &rusqlite::Row) -> rusqlite::Result<ExportRow> {
     Ok(ExportRow {
@@ -143,6 +147,7 @@ fn map_export_row(row: &rusqlite::Row) -> rusqlite::Result<ExportRow> {
         useful_count: row.get(9)?,
         not_useful_count: row.get(10)?,
         status: row.get(11)?,
+        root_of: row.get(12)?,
     })
 }
 
@@ -245,6 +250,7 @@ impl MemoryStore {
                 mnemonics,
                 tags,
                 status: (row.status != "active").then(|| row.status.clone()),
+                root_of: row.root_of.clone(),
                 links,
                 created_at: Some(row.created_at.clone()),
                 updated_at: Some(row.updated_at.clone()),
@@ -346,6 +352,9 @@ impl MemoryStore {
             let status = fm.status.as_deref().unwrap_or("active");
             let Some(id) = by_uuid(&fm.uuid)? else {
                 let id = insert_imported(conn, fm, content, embedder)?;
+                if fm.root_of.is_some() {
+                    apply_in(conn, &[Op::SetRoot { target: format!("#{}", sid_of(conn, id)?), tag: fm.root_of.clone() }])?;
+                }
                 for alias in &fm.mnemonics {
                     if let Ok(mn_id) = claim_mnemonic(conn, id, alias, false) {
                         set_mnemonic_vector(conn, mn_id, &embedder.embed(alias)?)?;
@@ -356,10 +365,10 @@ impl MemoryStore {
             };
 
             let key = format!("#{}", sid_of(conn, id)?);
-            let (title, old_content, tags_json, old_status): (String, String, String, String) = conn.query_row(
-                "SELECT title, content, tags, status FROM memories WHERE id = ?1",
+            let (title, old_content, tags_json, old_status, old_root): (String, String, String, String, Option<String>) = conn.query_row(
+                "SELECT title, content, tags, status, root_of FROM memories WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
             let old_tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let old_aliases: Vec<String> = MemoryStore::get_mnemonics_for_memory(conn, id)?
@@ -398,6 +407,10 @@ impl MemoryStore {
                     "retired" => Op::Retire { target: key.clone(), superseded_by: None },
                     _ => Op::Restore { target: key.clone(), embedding: embedder.embed(&fm.mnemonic)? },
                 });
+            }
+            if old_root != fm.root_of {
+                what.push("root");
+                ops.push(Op::SetRoot { target: key.clone(), tag: fm.root_of.clone() });
             }
             apply_in(conn, &ops)?;
             changes.push((id, Some(what)));
@@ -606,6 +619,7 @@ mod tests {
     #[test]
     fn test_export_import_roundtrip() -> Result<()> {
         let store = make_store_with_data()?;
+        store.set_root("api endpoints", Some("arch"))?;
         let dir = TempDir::new()?;
         store.export(dir.path(), None)?;
 
@@ -621,6 +635,11 @@ mod tests {
         // Verify links were recreated
         let links = store2.get_links("project design")?;
         assert!(!links.is_empty(), "links should be recreated on import");
+
+        // A tag root survives the roundtrip.
+        let again = TempDir::new()?;
+        store2.export(again.path(), None)?;
+        assert!(std::fs::read_to_string(again.path().join("api-endpoints.md"))?.contains("root_of: arch"));
 
         Ok(())
     }

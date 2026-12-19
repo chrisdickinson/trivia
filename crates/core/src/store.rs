@@ -399,6 +399,12 @@ impl MemoryStore {
              CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);"
         )?;
 
+        // --- Tag roots ---
+        add_column("ALTER TABLE memories ADD COLUMN root_of TEXT;")?;
+        self.conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_root_of ON memories(root_of) WHERE root_of IS NOT NULL;"
+        )?;
+
         // --- Auth tables migration ---
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS users (
@@ -520,6 +526,13 @@ impl MemoryStore {
             Some(Outcome::Memorized(r)) => Ok(r),
             _ => unreachable!("Memorize yields Memorized"),
         }
+    }
+
+    /// Make `key` the root of `tag` (taking it from any previous root), or
+    /// with `None` stop it being a root. See [`Op::SetRoot`].
+    pub fn set_root(&self, key: &str, tag: Option<&str>) -> Result<()> {
+        self.apply(&[Op::SetRoot { target: key.into(), tag: tag.map(Into::into) }])?;
+        Ok(())
     }
 
     pub fn link(&self, source: &str, target: &str, link_type: &str) -> Result<()> {
@@ -1451,6 +1464,8 @@ pub struct MemorizeResult {
     /// The mnemonic named a retired memory, which is now active again.
     pub restored: bool,
     pub neighbors: Vec<MemorizeNeighbor>,
+    /// Titles of the tag roots this memory is linked `derived_from`.
+    pub roots: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

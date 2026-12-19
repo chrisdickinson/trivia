@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use trivia_core::{Embedder, ImportOptions, ListOptions, MemoryStore, Status, TriviaConfig};
+use trivia_core::{Embedder, ImportOptions, ListOptions, MemoryStore, Op, Status, TriviaConfig};
 
 use trivia_cli::{acl, mcp, www};
 
@@ -26,6 +26,12 @@ enum Command {
         /// Categorization tags
         #[arg(long, short)]
         tag: Vec<String>,
+        /// Link to this memory (mnemonic or short id), in the same write
+        #[arg(long)]
+        link: Vec<String>,
+        /// Type of the `--link` links
+        #[arg(long, default_value = "derived_from")]
+        link_type: String,
     },
     /// Retrieve memories by semantic similarity
     Recall {
@@ -73,6 +79,14 @@ enum Command {
     Restore {
         /// Mnemonic or short id
         mnemonic: String,
+    },
+    /// Make a memory the root of a tag: memories with the tag, or a tag below
+    /// it, are linked `derived_from` it
+    Root {
+        /// Mnemonic or short id
+        mnemonic: String,
+        /// Tag; omit to stop the memory being a root
+        tag: Option<String>,
     },
     /// Permanently delete retired memories that nothing links to
     Gc {
@@ -296,10 +310,24 @@ fn main() -> Result<()> {
             mnemonic,
             content,
             tag,
+            link,
+            link_type,
         } => {
             let tags = TriviaConfig::merge_tags(&config.memorize.tags, &tag);
             let embedding = embedder.embed(&mnemonic)?;
-            store.memorize(&mnemonic, &content, &tags, &embedding)?;
+            let mut ops = vec![Op::Memorize {
+                mnemonic: mnemonic.clone(),
+                content,
+                tags,
+                embedding,
+                auto_merge: true,
+            }];
+            ops.extend(link.into_iter().map(|target| Op::Link {
+                source: mnemonic.clone(),
+                target,
+                link_type: link_type.clone(),
+            }));
+            store.apply(&ops)?;
             eprintln!("Memorized: {mnemonic}");
         }
         Command::Recall {
@@ -446,6 +474,9 @@ fn main() -> Result<()> {
         Command::Retire { mnemonic, superseded_by } => {
             store.retire(&mnemonic, superseded_by.as_deref())?;
             eprintln!("Retired: {mnemonic}");
+        }
+        Command::Root { mnemonic, tag } => {
+            store.set_root(&mnemonic, tag.as_deref())?;
         }
         Command::Restore { mnemonic } => {
             let title = store

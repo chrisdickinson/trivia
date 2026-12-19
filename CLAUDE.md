@@ -32,7 +32,7 @@ cargo test -p trivia-core -- test_name
 
 ### `crates/core` (trivia-core)
 
-- **`changeset.rs`** — the single write path: `MemoryStore::apply(&[Op])` runs ops (memorize, edit, alias, link, merge, retire, restore) in one transaction. Public write methods are wrappers.
+- **`changeset.rs`** — the single write path: `MemoryStore::apply(&[Op])` runs ops (memorize, edit, alias, link, merge, retire, restore, set root) in one transaction. Public write methods are wrappers. Writing a memory's tags links it `derived_from` the root of each tag it carries or sits below (`memories.root_of`); declaring a root backfills those links.
 - **`store.rs`** — `MemoryStore` wrapping a single `rusqlite::Connection`. SQLite schema: `memories` table, `memory_vectors` (sqlite-vec, float[384] KNN via L2), `memory_links` (typed edges), `memory_fts` (FTS5 with porter stemmer, synced via triggers). Additive migration — no version table, `ADD COLUMN IF NOT EXISTS` pattern.
 - **`embedder.rs`** — `Embedder` wrapping `fastembed::TextEmbedding` (AllMiniLM-L6-V2, 384 dims). Embeds the **mnemonic**, not the content.
 - **`config.rs`** — `TriviaConfig` from `trivia.toml`, discovered by walking up from `CLAUDE_PLUGIN_ROOT` or CWD.
@@ -41,7 +41,7 @@ cargo test -p trivia-core -- test_name
 ### `apps/cli` (trivia-cli → binary `trivia`)
 
 - **`main.rs`** — Clap CLI. Auto-detects MCP mode when stdin is not a TTY and no args given. DB path: `TRIVIA_DB` env > config > `~/.claude/trivia.db`.
-- **`mcp.rs`** — MCP server via `tower-mcp` + `StdioTransport`. Tools: memorize, recall, list, get, rate, link, merge, edit, rename-tag, export, import, list-tags. Uses `Arc<Mutex<MemoryStore>>` / `Arc<Mutex<Embedder>>` for async.
+- **`mcp.rs`** — MCP server via `tower-mcp` + `StdioTransport`. Tools: memorize (with `links`), memorize_many, recall, list, get, rate, link, merge, edit, rename-tag, export, import, list-tags. Uses `Arc<Mutex<MemoryStore>>` / `Arc<Mutex<Embedder>>` for async.
 - **`www.rs`** — Axum REST API. Static files embedded at compile time via `include_dir!("www/dist")` with SPA fallback.
 
 ### `apps/cli/www` (React web UI)
