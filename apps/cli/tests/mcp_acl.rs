@@ -451,3 +451,24 @@ async fn edit_retire_hides_from_recall_and_get_forwards() {
     let resp = call_tool(&app, &sid, "link", json!({"source": "project fact", "target": "private fact", "link_type": "supersedes", "remove": true})).await;
     assert!(!is_error(&resp), "unlink failed: {resp}");
 }
+
+#[tokio::test]
+async fn empty_tag_filtered_recall_explains_itself() {
+    let (app, store) = test_app(Acl::open());
+    seed(&store).await;
+    let sid = init(&app).await;
+
+    let resp = call_tool(&app, &sid, "recall", json!({"query": "fact", "tags": ["proj"]})).await;
+    let text = result_text(&resp);
+    assert!(text.contains("Tag `proj` matches no memories. Similar tags: `project` (1)."), "{text}");
+    assert!(text.contains("Without the tag filter: 3 results."), "{text}");
+
+    // Suggestions and counts leave out what the caller cannot read.
+    let (app, store) = test_app(Acl::parse("test:read,*:none").unwrap());
+    seed(&store).await;
+    let sid = init(&app).await;
+    let resp = call_tool(&app, &sid, "recall", json!({"query": "fact", "tags": ["proj"]})).await;
+    let text = result_text(&resp);
+    assert!(!text.contains("project"), "{text}");
+    assert!(text.contains("Without the tag filter: 1 result."), "{text}");
+}

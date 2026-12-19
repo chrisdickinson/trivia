@@ -702,7 +702,66 @@ impl MemoryStore {
         Ok(self.recall_with(query_embedding, &opts)?.memories)
     }
 
+    /// Rank, then bump recall stats on what is returned.
     pub fn recall_with(&self, query_embedding: &[f32], opts: &RecallOptions) -> Result<Recalled> {
+        let recalled = self.rank(query_embedding, opts)?;
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE memories SET recall_count = recall_count + 1, last_recalled_at = datetime('now') WHERE sid = ?1",
+        )?;
+        for m in &recalled.memories {
+            stmt.execute(params![m.id])?;
+        }
+        Ok(recalled)
+    }
+
+    /// Why a tag-filtered recall came back empty: the memories each filter tag
+    /// reaches, tags resembling any that reach none, and how many results the
+    /// query has without the filter. `min_score` and `readable` mirror the
+    /// caller's own filtering of results.
+    pub fn explain_empty(
+        &self,
+        query_embedding: &[f32],
+        opts: &RecallOptions,
+        min_score: f64,
+        readable: &dyn Fn(&[String]) -> bool,
+    ) -> Result<EmptyRecall> {
+        let mut stmt = self.conn.prepare("SELECT tags FROM memories WHERE status = 'active'")?;
+        let rows: Vec<Vec<String>> = stmt
+            .query_map([], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default()))?
+            .collect::<std::result::Result<Vec<Vec<String>>, _>>()?
+            .into_iter()
+            .filter(|tags| readable(tags))
+            .collect();
+
+        let mut counts: std::collections::BTreeMap<&str, i64> = Default::default();
+        for t in rows.iter().flatten() {
+            *counts.entry(t).or_default() += 1;
+        }
+        let counts: Vec<TagCount> = counts.into_iter().map(|(tag, count)| TagCount { tag: tag.into(), count }).collect();
+
+        let filters = opts
+            .tags
+            .unwrap_or_default()
+            .iter()
+            .map(|f| {
+                let memories = rows.iter().filter(|tags| tags.iter().any(|t| tag_within(t, f))).count();
+                let similar = if memories == 0 { similar_tags(f, &counts) } else { Vec::new() };
+                FilterReach { tag: f.clone(), memories, similar }
+            })
+            .collect();
+
+        let unfiltered = self
+            .rank(query_embedding, &RecallOptions { tags: None, ..opts.clone() })?
+            .memories
+            .iter()
+            .filter(|m| m.score >= min_score && readable(&m.tags))
+            .count();
+
+        Ok(EmptyRecall { filters, unfiltered })
+    }
+
+    /// Active memories ranked by composite score, with no side effects.
+    fn rank(&self, query_embedding: &[f32], opts: &RecallOptions) -> Result<Recalled> {
         let limit = opts.limit;
         // Overfetch for reranking, dedup, tag filtering and retired memories.
         let base_fetch = limit * 5;
@@ -724,8 +783,9 @@ impl MemoryStore {
         let mut candidates: Vec<(i64, Memory)> = Vec::new();
         for (id, distance) in self.knn(query_embedding, fetch_limit, true)? {
             let mem = self.load_memory(id, distance)?;
-            let tag_ok = opts.tags.is_none_or(|f| f.iter().any(|t| mem.tags.contains(t)));
-            let excluded = opts.exclude_tags.is_some_and(|ex| ex.iter().any(|t| mem.tags.contains(t)));
+            let within = |filter: &[String]| filter.iter().any(|f| mem.tags.iter().any(|t| tag_within(t, f)));
+            let tag_ok = opts.tags.is_none_or(within);
+            let excluded = opts.exclude_tags.is_some_and(within);
             if tag_ok && !excluded {
                 candidates.push((id, mem));
             }
@@ -797,14 +857,6 @@ impl MemoryStore {
         }
         superseded.retain(|s| !memories.iter().any(|m| m.mnemonic == s.successor));
         superseded.dedup_by(|a, b| a.successor == b.successor);
-
-        // Update recall stats for all returned memories
-        let mut stmt = self.conn.prepare_cached(
-            "UPDATE memories SET recall_count = recall_count + 1, last_recalled_at = datetime('now') WHERE sid = ?1",
-        )?;
-        for m in &memories {
-            stmt.execute(params![m.id])?;
-        }
 
         Ok(Recalled { memories, superseded })
     }
@@ -1206,6 +1258,28 @@ fn tag_within(tag: &str, parent: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(TAG_SEPARATORS))
 }
 
+/// Up to five tags resembling `filter`: sharing its last segment (`foo` for
+/// `project:foo`) or within a few edits of it. Closest first, then most used.
+fn similar_tags(filter: &str, tags: &[TagCount]) -> Vec<TagCount> {
+    let leaf = |t: &str| t.rsplit(TAG_SEPARATORS).next().unwrap_or(t).to_lowercase();
+    let filter = filter.to_lowercase();
+    let filter_leaf = leaf(&filter);
+    let max_edits = (filter.len() / 3).max(2);
+    let mut scored: Vec<(bool, usize, &TagCount)> = tags
+        .iter()
+        .filter_map(|tc| {
+            let tag = tc.tag.to_lowercase();
+            let tag_leaf = leaf(&tag);
+            let shares = |hay: &str, needle: &str| needle.len() >= 3 && hay.contains(needle);
+            let related = shares(&tag, &filter_leaf) || shares(&filter, &tag_leaf);
+            let edits = strsim::levenshtein(&filter, &tag).min(strsim::levenshtein(&filter_leaf, &tag_leaf));
+            (related || edits <= max_edits).then_some((!related, edits, tc))
+        })
+        .collect();
+    scored.sort_by(|a, b| (a.0, a.1, -a.2.count).cmp(&(b.0, b.1, -b.2.count)));
+    scored.into_iter().take(5).map(|(_, _, tc)| tc.clone()).collect()
+}
+
 /// Group tags one level below `parent` (or at the top level), counting
 /// distinct memories and distinct tags in each group.
 fn group_tags(rows: &[Headline], parent: Option<&str>) -> Vec<TagGroup> {
@@ -1268,6 +1342,46 @@ pub struct Recalled {
     pub memories: Vec<Memory>,
     /// Retired memories that would have ranked, and what replaced them.
     pub superseded: Vec<Superseded>,
+}
+
+/// See [`MemoryStore::explain_empty`].
+#[derive(Debug, Clone, Serialize)]
+pub struct EmptyRecall {
+    pub filters: Vec<FilterReach>,
+    /// Results the query returns with no tag filter.
+    pub unfiltered: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FilterReach {
+    pub tag: String,
+    /// Active memories carrying the tag or a tag below it.
+    pub memories: usize,
+    /// Existing tags resembling it, when it reaches nothing.
+    pub similar: Vec<TagCount>,
+}
+
+impl std::fmt::Display for EmptyRecall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for r in &self.filters {
+            if r.memories > 0 {
+                let noun = if r.memories == 1 { "memory" } else { "memories" };
+                writeln!(f, "Tag `{}` matches {} {noun}, none ranked for this query.", r.tag, r.memories)?;
+                continue;
+            }
+            write!(f, "Tag `{}` matches no memories.", r.tag)?;
+            if !r.similar.is_empty() {
+                let similar: Vec<String> = r.similar.iter().map(|t| format!("`{}` ({})", t.tag, t.count)).collect();
+                write!(f, " Similar tags: {}.", similar.join(", "))?;
+            }
+            writeln!(f)?;
+        }
+        match self.unfiltered {
+            0 => write!(f, "Without the tag filter: no results either."),
+            1 => write!(f, "Without the tag filter: 1 result."),
+            n => write!(f, "Without the tag filter: {n} results."),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2219,6 +2333,63 @@ mod tests {
         assert_eq!(everything.total, 6);
         let with_retired = store.list(&ListOptions { tag: Some("*"), limit: 100, include_retired: true, ..Default::default() }, &all)?;
         assert_eq!(with_retired.total, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn tag_filter_matches_tags_below_it() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("inputs", "a", &["spelunk/x/inputs".into()], &axis(0))?;
+        store.memorize("project", "b", &["proj:x".into()], &axis(1))?;
+        store.memorize("sibling", "c", &["spelunk/xy".into()], &axis(2))?;
+
+        let titles = |tags: &[String], exclude: Option<&[String]>| -> Result<Vec<String>> {
+            let opts = RecallOptions { limit: 10, tags: Some(tags), exclude_tags: exclude, ..Default::default() };
+            let mut t: Vec<String> = store.rank(&axis(0), &opts)?.memories.into_iter().map(|m| m.mnemonic).collect();
+            t.sort();
+            Ok(t)
+        };
+        assert_eq!(titles(&["spelunk/x".into()], None)?, ["inputs"]);
+        assert_eq!(titles(&["spelunk".into()], None)?, ["inputs", "sibling"]);
+        assert_eq!(titles(&["proj".into()], None)?, ["project"]);
+        assert_eq!(titles(&["spelunk".into()], Some(&["spelunk/x".into()]))?, ["sibling"]);
+        Ok(())
+    }
+
+    #[test]
+    fn explain_empty_reports_reach_similar_tags_and_unfiltered_count() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("one", "a", &["frobnicator".into()], &axis(0))?;
+        store.memorize("two", "b", &["frobnicator".into()], &axis(1))?;
+        store.memorize("three", "c", &["spelunk/frobnicator-inputs".into()], &axis(2))?;
+        store.memorize("four", "d", &["unrelated".into()], &axis(3))?;
+
+        let tags = ["project:frobnicator".to_string(), "unrelated".to_string()];
+        let opts = RecallOptions { limit: 5, tags: Some(&tags), ..Default::default() };
+        let why = store.explain_empty(&axis(0), &opts, f64::MIN, &|_| true)?;
+        assert_eq!(why.filters[0].memories, 0);
+        let similar: Vec<&str> = why.filters[0].similar.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(similar, ["frobnicator", "spelunk/frobnicator-inputs"]);
+        assert_eq!(why.filters[1].memories, 1);
+        assert!(why.filters[1].similar.is_empty());
+        assert_eq!(why.unfiltered, 4);
+
+        let shown = why.to_string();
+        assert!(shown.contains("Tag `project:frobnicator` matches no memories. Similar tags: `frobnicator` (2)"), "{shown}");
+        assert!(shown.contains("Tag `unrelated` matches 1 memory"), "{shown}");
+        assert!(shown.ends_with("Without the tag filter: 4 results."), "{shown}");
+
+        // A misspelt tag finds its neighbour; unreadable memories count nowhere.
+        let hide = |t: &[String]| !t.contains(&"spelunk/frobnicator-inputs".to_string());
+        let tags = ["project:frobnicatr".to_string()];
+        let opts = RecallOptions { limit: 5, tags: Some(&tags), ..Default::default() };
+        let why = store.explain_empty(&axis(0), &opts, f64::MIN, &hide)?;
+        let similar: Vec<&str> = why.filters[0].similar.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(similar, ["frobnicator"]);
+        assert_eq!(why.unfiltered, 3);
+
+        // Explaining does not count as recalling.
+        assert!(store.get(&["one".into()], false)?[0].memory.as_ref().unwrap().recall_count == 0);
         Ok(())
     }
 }

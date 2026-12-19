@@ -41,13 +41,13 @@ struct RecallInput {
     query: String,
     /// Maximum number of results (default: 5, max: 10)
     limit: Option<usize>,
-    /// Optional tag filter — only return memories with at least one matching tag
+    /// Optional tag filter — only return memories with at least one of these tags or a tag below one (`a/b` also matches `a/b/c` and `a/b:c`)
     tags: Option<Vec<String>>,
     /// Minimum composite score threshold — filter out low-relevance results
     min_score: Option<f64>,
     /// Boost results containing this text in mnemonic or body. Prefer short, specific strings.
     full_text_search: Option<String>,
-    /// Exclude memories with any of these tags
+    /// Exclude memories with any of these tags or a tag below one
     exclude_tags: Option<Vec<String>>,
     /// Maximum body characters to return per memory (truncates with "... (N more chars)")
     truncate: Option<usize>,
@@ -454,7 +454,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let recall = ToolBuilder::new("recall")
-        .description("Retrieve previously memorized facts by semantic similarity. Provide a natural language query describing what you're looking for. Use `full_text_search` alongside it to boost results that contain a specific keyword or phrase — this is useful when you know the exact term but want semantic ranking too. Use min_score to filter low-relevance results. Use exclude_tags to hide irrelevant categories.")
+        .description("Retrieve previously memorized facts by semantic similarity. Provide a natural language query describing what you're looking for. Use `full_text_search` alongside it to boost results that contain a specific keyword or phrase — this is useful when you know the exact term but want semantic ranking too. Use min_score to filter low-relevance results. Use exclude_tags to hide irrelevant categories. A tag filter also matches tags below it: `a/b` matches `a/b/c` and `a/b:c`. When a tag-filtered recall finds nothing, the response says how many memories each tag matches, suggests similar existing tags, and gives the unfiltered result count.")
         .read_only()
         .extractor_handler(
             s,
@@ -492,7 +492,14 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                 memories.retain(|m| m.score >= min_score);
 
                 if memories.is_empty() && superseded.is_empty() {
-                    return Ok(CallToolResult::text("No memories found."));
+                    if opts.tags.is_none_or(|t| t.is_empty()) {
+                        return Ok(CallToolResult::text("No memories found."));
+                    }
+                    let readable = |tags: &[String]| acl.is_open() || acl.check_read(tags);
+                    let why = app.store.lock().await
+                        .explain_empty(&embedding, &opts, min_score, &readable)
+                        .tool_context("recall failed")?;
+                    return Ok(CallToolResult::text(format!("No memories found.\n{why}")));
                 }
 
                 let truncate = input.truncate.or(app.config.recall.body_max_chars);

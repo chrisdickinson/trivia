@@ -11,7 +11,7 @@ pub use embedder::Embedder;
 pub use export::{ImportOptions, ImportResult};
 pub use changeset::{Op, Outcome};
 pub use store::{
-    EditResult, Got, Headline, ListOptions, ListPage, Memory, MemoryLink, MemoryStore,
+    EditResult, EmptyRecall, FilterReach, Got, Headline, ListOptions, ListPage, Memory, MemoryLink, MemoryStore,
     MemorizeNeighbor, MemorizeResult, MergeCandidate, MemorySummary, RecallOptions, Recalled,
     ScoringConfig, Status, Superseded, TagCount, TagGroup,
 };
