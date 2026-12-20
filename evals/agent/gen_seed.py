@@ -56,6 +56,18 @@ for i, (n, txt) in enumerate([
     add(f"search latency finding: {n}", [f"{S}/findings"], txt)
 for n in ["shard size report", "query logs sample", "GC logs", "load test results"]:
     add(f"search latency input: {n}", [f"{S}/inputs"], f"Input for the search latency study: {n}.")
+B = "research/billing-export"
+add("billing export investigation: root", [B], "Root of the billing export failures investigation, opened December 2026. Findings derive from this memory.")
+for n in ["export worker logs", "invoice table schema"]:
+    add(f"billing export input: {n}", [f"{B}/inputs"], f"Input for the billing export investigation: {n}.")
+C = "research/cache-eviction"
+add("cache eviction investigation: overview", [C], "Overview of the cache eviction investigation: why hot keys are evicted under moderate load.")
+for n, txt in [
+    ("LRU thrash on large values", "Values over 1 MB push dozens of hot keys out of the LRU at once."),
+    ("TTL jitter missing", "All session keys share one TTL, so they expire together every 30 minutes."),
+    ("memory fragmentation", "Allocator fragmentation leaves 30% of cache memory unusable after a day."),
+]:
+    add(f"cache eviction finding: {n}", [f"{C}/findings"], txt)
 P = "project:trivia"
 for n, txt in [
     ("trivia store design", "MemoryStore wraps one rusqlite Connection; sqlite-vec for KNN; FTS5 for keyword boost."),

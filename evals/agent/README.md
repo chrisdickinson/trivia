@@ -19,5 +19,11 @@ EVAL_REPS=3 python3 evals/agent/run.py            # all tasks; or name some
 
 Per run it prints the score, tool calls, characters of tool output, and cost.
 `EVAL_MODEL` (default `sonnet`), `EVAL_REPS`, `EVAL_JOBS` adjust the sweep. The
-seed is synthetic: 72 memories in tag families, one stale fact, one retired
-policy with a successor.
+seed is synthetic: 79 memories in tag families, one stale fact, one retired
+policy with a successor, and per-investigation root memories.
+
+`link_root`, `tag_root` and `bad_target` save findings linked `derived_from` an
+investigation root and are scored from each run's database: every finding saved
+once with its edge, every memory under a tag linked to the tag's root, and a
+finding whose link target is misspelled ending up saved once and linked to the
+real root.
