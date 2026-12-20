@@ -34,7 +34,7 @@ enum Command {
         /// Maximum number of results
         #[arg(long, short, default_value_t = 5)]
         limit: usize,
-        /// Filter by tag
+        /// Filter by tag; also matches tags below it (`a/b` matches `a/b/c`)
         #[arg(long, short)]
         tag: Vec<String>,
         /// Output as JSON
@@ -320,6 +320,10 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&memories)?);
             } else if memories.is_empty() {
                 println!("No memories found.");
+                if let Some(tags) = tags {
+                    let opts = trivia_core::RecallOptions { limit, tags: Some(tags), ..Default::default() };
+                    println!("{}", store.explain_empty(&embedding, &opts, f64::MIN, &|_| true)?);
+                }
             } else {
                 for (i, mem) in memories.iter().enumerate() {
                     println!(
