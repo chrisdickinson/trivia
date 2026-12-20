@@ -1,5 +1,5 @@
 """Run each task against each trivia build with an isolated claude -p, then score."""
-import json, os, shutil, subprocess, sys, re
+import json, os, shutil, sqlite3, subprocess, sys, re
 from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 # trivia-before and trivia-after binaries to compare.
@@ -16,14 +16,54 @@ TASKS = {
  "overview": "Using the trivia memory store, give me an overview of what it covers: the main areas and roughly how many memories are in each.",
  "remove": "The trivia memory about the legacy cron host is obsolete; that host was decommissioned last month. Remove it from the memory store.",
  "policy": "Using the trivia memory store, what is our current policy for running database schema migrations?",
+ "link_root": """I'm investigating the billing export failures. Save these 5 findings in the trivia memory store as separate memories, tagged research/billing-export/findings, each linked derived_from the investigation's root memory 'billing export investigation: root'.
+- billing export finding: worker OOM. The nightly export worker ran out of memory on accounts with more than 50k invoices (BX-101).
+- billing export finding: timezone cutoff. Invoices created after 23:00 UTC landed in the next day's export (BX-102).
+- billing export finding: CSV quoting. Customer names containing commas broke CSV column alignment (BX-103).
+- billing export finding: multipart upload abort. Uploads over 5 GB were aborted because multipart upload was not enabled (BX-104).
+- billing export finding: rate-limit backoff missing. The exporter retried HTTP 429 responses immediately, extending the outage (BX-105).""",
+ "tag_root": """In the trivia memory store, make 'cache eviction investigation: overview' the root of the tag research/cache-eviction: every memory under that tag, now and in future, should be linked derived_from it. Then save these 3 findings tagged research/cache-eviction/findings:
+- cache eviction finding: no admission policy. Every miss is admitted, so one-off scans evict hot keys (CE-201).
+- cache eviction finding: coarse eviction metrics. Eviction counts are only exported hourly, hiding minute-level bursts (CE-202).
+- cache eviction finding: replica cold start. A restarted replica serves from an empty cache for 10 minutes (CE-203).""",
+ "bad_target": """Save this finding in the trivia memory store, tagged research/billing-export/findings and linked derived_from the investigation root 'billing export investigaton: root':
+- billing export finding: duplicate rows on resume. Resuming a failed export re-sent the last batch, duplicating up to 1,000 rows (BX-201).""",
 }
+
+def derived(db, root, markers):
+    """For each marker: active memories whose mnemonic or content contains it, and how many link derived_from `root`."""
+    con = sqlite3.connect(db)
+    rid = (con.execute("SELECT id FROM memories WHERE mnemonic = ?", (root,)).fetchone() or [None])[0]
+    out = {}
+    for m in markers:
+        ids = [r[0] for r in con.execute("SELECT id FROM memories WHERE status = 'active' AND instr(lower(mnemonic || ' ' || content), lower(?)) > 0", (m,))]
+        linked = [i for i in ids if con.execute("SELECT 1 FROM memory_links WHERE source_id = ? AND target_id = ? AND link_type = 'derived_from'", (i, rid)).fetchone()]
+        out[m] = (len(ids), len(linked))
+    con.close()
+    return out
 
 def trivia(build, db, *args):
     env = dict(os.environ, TRIVIA_DB=db, CLAUDE_PLUGIN_ROOT=os.path.dirname(db))
     return subprocess.run([os.path.join(BIN, "trivia-" + build), *args], env=env, capture_output=True, text=True).stdout
 
-def score(task, answer, db):
+def score(task, answer, db, errors):
     a = answer.lower()
+    if task == "link_root":
+        st = derived(db, "billing export investigation: root", [f"BX-10{i}" for i in range(1, 6)])
+        ok = sum(1 for n, l in st.values() if n == 1 and l == 1)
+        return ok / 5, f"{ok}/5 saved once and linked; copies={[n for n, _ in st.values()]}"
+    if task == "tag_root":
+        old = ["LRU thrash on large values", "TTL jitter missing", "memory fragmentation"]
+        st = derived(db, "cache eviction investigation: overview", old + ["CE-201", "CE-202", "CE-203"])
+        ok = sum(1 for n, l in st.values() if n == 1 and l == 1)
+        probe = db + ".probe"
+        shutil.copy(db, probe)
+        trivia("after", probe, "memorize", "cache eviction finding: probe write", "Probe written after the run.", "-t", "research/cache-eviction/findings")
+        later = derived(probe, "cache eviction investigation: overview", ["probe write"])["probe write"][1] == 1
+        return ok / 6, f"{ok}/6 linked (3 existing, 3 new); later write linked={later}"
+    if task == "bad_target":
+        n, l = derived(db, "billing export investigation: root", ["BX-201"])["BX-201"]
+        return float(n == 1 and l == 1), f"copies={n} linked={l} failed_calls={errors}"
     if task == "enumerate":
         found = sum(1 for m in truth["findings"] if m.split(": ", 1)[1].lower() in a)
         return found / len(truth["findings"]), f"{found}/{len(truth['findings'])} findings"
@@ -64,26 +104,29 @@ def run(build, task, rep):
            "--max-turns", "30", "--output-format", "stream-json", "--verbose"]
     with open(os.path.join(d, "transcript.jsonl"), "w") as f:
         subprocess.run(cmd, cwd=d, stdout=f, stderr=subprocess.DEVNULL, timeout=900)
-    calls, result_chars, answer, usage = [], 0, "", {}
+    calls, names, errors, result_chars, answer, usage = [], {}, [], 0, "", {}
     for line in open(os.path.join(d, "transcript.jsonl")):
         ev = json.loads(line)
         if ev.get("type") == "assistant":
             for b in ev["message"]["content"]:
                 if b.get("type") == "tool_use":
-                    calls.append((b["name"].replace("mcp__trivia__", ""), b["input"]))
+                    names[b["id"]] = b["name"].replace("mcp__trivia__", "")
+                    calls.append((names[b["id"]], b["input"]))
         elif ev.get("type") == "user":
             for b in ev["message"].get("content", []):
                 if isinstance(b, dict) and b.get("type") == "tool_result":
+                    if b.get("is_error"):
+                        errors.append(names.get(b.get("tool_use_id"), "?"))
                     c = b.get("content")
                     result_chars += len(c if isinstance(c, str) else json.dumps(c))
         elif ev.get("type") == "result":
             answer, usage = ev.get("result") or "", ev
-    s, note = score(task, answer, db)
-    rec = dict(build=build, task=task, rep=rep, score=s, note=note, calls=calls, n_calls=len(calls),
+    s, note = score(task, answer, db, errors)
+    rec = dict(build=build, task=task, rep=rep, score=s, note=note, calls=calls, n_calls=len(calls), errors=errors,
                result_chars=result_chars, cost=usage.get("total_cost_usd"), turns=usage.get("num_turns"),
                duration_s=(usage.get("duration_ms") or 0) / 1000, answer=answer)
     json.dump(rec, open(os.path.join(d, "result.json"), "w"), indent=1)
-    print(f"{build:6} {task:9} #{rep} score={s:.2f} calls={len(calls):2} chars={result_chars:6} ${usage.get('total_cost_usd') or 0:.3f} {note}", flush=True)
+    print(f"{build:6} {task:10} #{rep} score={s:.2f} calls={len(calls):2} chars={result_chars:6} ${usage.get('total_cost_usd') or 0:.3f} {note}", flush=True)
     return rec
 
 if __name__ == "__main__":
