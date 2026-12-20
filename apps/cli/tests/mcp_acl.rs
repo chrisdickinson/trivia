@@ -499,3 +499,27 @@ async fn empty_tag_filtered_recall_explains_itself() {
     assert!(!text.contains("project"), "{text}");
     assert!(text.contains("Without the tag filter: 1 result."), "{text}");
 }
+
+#[tokio::test]
+async fn memorize_warns_about_near_duplicate_tags() {
+    let (app, store) = test_app(Acl::open());
+    seed(&store).await;
+    let sid = init(&app).await;
+    let args = json!({"mnemonic": "typo note", "content": "x", "tags": ["projct"]});
+
+    let resp = call_tool(&app, &sid, "memorize", args.clone()).await;
+    let text = result_text(&resp);
+    assert!(text.contains("New tag `projct` resembles existing `project` (1)."), "{text}");
+
+    let resp = call_tool(&app, &sid, "edit", json!({"mnemonic": "test fact", "add_tags": ["Test"]})).await;
+    let text = result_text(&resp);
+    assert!(text.contains("New tag `Test` resembles existing `test` (1)."), "{text}");
+
+    // Unreadable tags are not suggested.
+    let (app, store) = test_app(Acl::parse("projct:update,*:none").unwrap());
+    seed(&store).await;
+    let sid = init(&app).await;
+    let resp = call_tool(&app, &sid, "memorize", args).await;
+    let text = result_text(&resp);
+    assert!(!text.contains("resembles"), "{text}");
+}

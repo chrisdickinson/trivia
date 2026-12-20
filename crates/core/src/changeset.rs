@@ -8,7 +8,7 @@ use zerocopy::IntoBytes;
 
 use crate::store::{
     AUTO_LINK_MAX_NEIGHBORS, AUTO_LINK_THRESHOLD, AUTO_MERGE_THRESHOLD, MemorizeNeighbor,
-    MemorizeResult, MemoryStore,
+    MemorizeResult, MemoryStore, tag_within,
 };
 
 /// One write. Targets name a memory by title, alias or short id.
@@ -47,11 +47,16 @@ pub enum Op {
     /// a tag below it, is linked `derived_from` the root, now and whenever its
     /// tags are written.
     SetRoot { target: String, tag: Option<String> },
+    /// Rename tag `from`, and every tag below it, to `to` on all memories,
+    /// retired ones included; a root of `from` (or below) moves with it.
+    RenameTag { from: String, to: String },
 }
 
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Memorized(MemorizeResult),
+    /// Memories changed by `RenameTag`.
+    Retagged(usize),
     Done,
 }
 
@@ -210,18 +215,83 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
             }
             conn.execute("UPDATE memories SET root_of = ?1 WHERE id = ?2", params![tag, id])?;
             if tag.is_some() {
-                conn.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
-                         SELECT DISTINCT m.id, r.id, 'derived_from' FROM memories r, memories m, json_each(m.tags) t
-                         WHERE r.id = ?1 AND m.id != r.id AND m.status = 'active' AND {UNDER_ROOT}"
-                    ),
-                    params![id],
-                )?;
+                link_to_root(conn, id)?;
             }
             Ok(Outcome::Done)
         }
+        Op::RenameTag { from, to } => rename_tag(conn, from, to).map(Outcome::Retagged),
     }
+}
+
+fn rename_tag(conn: &Connection, from: &str, to: &str) -> Result<usize> {
+    if from.is_empty() || to.is_empty() {
+        return Err(anyhow!("tag names must not be empty"));
+    }
+    if from == to {
+        return Ok(0);
+    }
+    let moved = |tag: &str| tag_within(tag, from).then(|| format!("{to}{}", &tag[from.len()..]));
+
+    let roots: Vec<(i64, String)> = conn
+        .prepare("SELECT id, root_of FROM memories WHERE root_of IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let root_moves: Vec<(i64, String)> =
+        roots.iter().filter_map(|(id, tag)| moved(tag).map(|t| (*id, t))).collect();
+    for (_, tag) in &root_moves {
+        if roots.iter().any(|(other, t)| t == tag && !root_moves.iter().any(|(m, _)| m == other)) {
+            return Err(anyhow!("{tag} already has a root; unset one with edit's root_of first"));
+        }
+    }
+    // Clear first so the unique index never sees two roots of one tag mid-update.
+    for (id, _) in &root_moves {
+        conn.execute("UPDATE memories SET root_of = NULL WHERE id = ?1", params![id])?;
+    }
+    for (id, tag) in &root_moves {
+        conn.execute("UPDATE memories SET root_of = ?1 WHERE id = ?2", params![tag, id])?;
+    }
+
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT id, tags, status FROM memories")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut count = 0;
+    for (id, json, status) in rows {
+        let tags: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+        if !tags.iter().any(|t| tag_within(t, from)) {
+            continue;
+        }
+        let mut renamed: Vec<String> = Vec::with_capacity(tags.len());
+        for t in tags {
+            let t = moved(&t).unwrap_or(t);
+            if !renamed.contains(&t) {
+                renamed.push(t);
+            }
+        }
+        write_tags(conn, id, &renamed)?;
+        if status == "active" {
+            link_roots(conn, id)?;
+        }
+        count += 1;
+    }
+    // A moved root now covers memories that already carried its new tag.
+    for (id, _) in &root_moves {
+        link_to_root(conn, *id)?;
+    }
+    Ok(count)
+}
+
+/// Link every active memory under root `root`'s tag `derived_from` it.
+fn link_to_root(conn: &Connection, root: i64) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type)
+             SELECT DISTINCT m.id, r.id, 'derived_from' FROM memories r, memories m, json_each(m.tags) t
+             WHERE r.id = ?1 AND m.id != r.id AND m.status = 'active' AND {UNDER_ROOT}"
+        ),
+        params![root],
+    )?;
+    Ok(())
 }
 
 /// `t.value` is root `r`'s tag or a tag below it.
@@ -577,6 +647,43 @@ mod tests {
         store.set_root("root2", None)?;
         store.apply(&[memorize("orphan", &["inv"], 6)])?;
         assert!(derived_from(&store, "orphan")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_tag_moves_tags_below_it_and_its_root() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.apply(&[
+            memorize("a", &["inv", "inv/x"], 0),
+            memorize("b", &["inv:y", "other"], 1),
+            memorize("c", &["invx"], 2),
+            memorize("d", &["project:inv"], 3),
+            memorize("root", &[], 4),
+        ])?;
+        store.set_root("root", Some("inv"))?;
+        store.apply(&[Op::Retire { target: "b".into(), superseded_by: None }])?;
+
+        assert_eq!(store.rename_tag("inv", "project:inv")?, 2);
+        let tags = |k: &str| -> Result<Vec<String>> { Ok(store.get_memory_by_mnemonic(k)?.unwrap().tags) };
+        assert_eq!(tags("a")?, ["project:inv", "project:inv/x"]);
+        assert_eq!(tags("b")?, ["project:inv:y", "other"], "retired memories are renamed too");
+        assert_eq!(tags("c")?, ["invx"], "invx is not below inv");
+
+        let root_of: Option<String> =
+            store.conn().query_row("SELECT root_of FROM memories WHERE title = 'root'", [], |r| r.get(0))?;
+        assert_eq!(root_of.as_deref(), Some("project:inv"));
+        assert_eq!(derived_from(&store, "d")?, ["root"], "the moved root covers memories already on the new tag");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_tag_refuses_to_merge_two_roots() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.apply(&[memorize("r1", &[], 0), memorize("r2", &[], 1), memorize("m", &["a"], 2)])?;
+        store.set_root("r1", Some("a"))?;
+        store.set_root("r2", Some("b"))?;
+        assert!(store.rename_tag("a", "b").is_err());
+        assert_eq!(store.get_memory_by_mnemonic("m")?.unwrap().tags, ["a"], "nothing changed");
         Ok(())
     }
 

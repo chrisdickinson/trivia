@@ -10,7 +10,7 @@ use tower_mcp::oauth::token::TokenClaims;
 use tower_mcp::transport::stdio::StdioTransport;
 use tower_mcp::{CallToolResult, McpRouter, ToolBuilder};
 use trivia_core::{
-    Embedder, Got, ListOptions, ListPage, Memory, MemoryStore, MemorizeResult, Op, Outcome, RecallOptions,
+    Embedder, Got, ListOptions, ListPage, Memory, MemoryStore, MemorizeResult, NearTag, Op, Outcome, RecallOptions,
     Status, Superseded, TriviaConfig,
 };
 
@@ -453,17 +453,54 @@ async fn memorize_all(app: &AppState, claims: &TokenClaims, inputs: &[MemorizeIn
         }
     }
 
-    let outcomes = app.store.lock().await.apply(&ops)?;
+    let new_tags: Vec<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Memorize { tags, .. } => Some(tags.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let store = app.store.lock().await;
+    let near = near_duplicate_tags(&store, &acl, &new_tags)?;
+    let outcomes = store.apply(&ops)?;
+    drop(store);
     let results = outcomes.iter().filter_map(|o| match o {
         Outcome::Memorized(r) => Some(r),
-        Outcome::Done => None,
+        _ => None,
     });
-    Ok(inputs
+    let mut out = inputs
         .iter()
         .zip(results)
         .map(|(input, r)| format_memorize_response(input, r))
         .collect::<Vec<_>>()
-        .join("\n\n"))
+        .join("\n\n");
+    out.push_str(&format_near_tags(&near));
+    Ok(out)
+}
+
+/// Existing tags each new tag in `tags` likely duplicates, limited to readable ones.
+fn near_duplicate_tags(store: &MemoryStore, acl: &Acl, tags: &[String]) -> Result<Vec<NearTag>> {
+    let mut near = store.near_duplicate_tags(tags)?;
+    if !acl.is_open() {
+        for n in &mut near {
+            n.similar.retain(|tc| acl.check_read(std::slice::from_ref(&tc.tag)));
+        }
+        near.retain(|n| !n.similar.is_empty());
+    }
+    Ok(near)
+}
+
+fn format_near_tags(near: &[NearTag]) -> String {
+    let mut out = String::new();
+    for n in near {
+        let similar: Vec<String> = n.similar.iter().map(|tc| format!("`{}` ({})", tc.tag, tc.count)).collect();
+        out.push_str(&format!("\n\nNew tag `{}` resembles existing {}.", n.tag, similar.join(", ")));
+    }
+    if !near.is_empty() {
+        out.push_str(" If they name the same thing, use the existing tag: `edit` with `add_tags`/`remove_tags`, or `rename-tag` to fold one into the other.");
+    }
+    out
 }
 
 async fn memory_tags(store: &Arc<Mutex<MemoryStore>>, mnemonic: &str) -> Result<Option<Vec<String>>> {
@@ -957,9 +994,10 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                 }
                 drop(embedder);
 
-                let result = app.store.lock().await
-                    .edit(&title, &after, &ops)
-                    .tool_context("edit failed")?;
+                let store = app.store.lock().await;
+                let near = near_duplicate_tags(&store, &acl, &input.add_tags).tool_context("edit failed")?;
+                let result = store.edit(&title, &after, &ops).tool_context("edit failed")?;
+                drop(store);
 
                 let mut output = if let Some(retire) = &input.retire {
                     match &retire.superseded_by {
@@ -984,6 +1022,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
                     Some(tag) => output.push_str(&format!("\nRoot of tag: {tag}")),
                     None => {}
                 }
+                output.push_str(&format_near_tags(&near));
                 Ok(CallToolResult::text(output))
             },
         )
@@ -991,7 +1030,7 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     let s = state.clone();
     let rename_tag = ToolBuilder::new("rename-tag")
-        .description("Rename a tag across all memories. No re-embedding needed.")
+        .description("Rename a tag, and every tag below it (`a` moves `a/b` and `a:c` too), across all memories, retired ones included. A root of the tag moves with it. Use it to fold a duplicate tag into the one in use. No re-embedding needed.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
