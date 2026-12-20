@@ -12,6 +12,6 @@ pub use export::{ImportOptions, ImportResult};
 pub use changeset::{Op, Outcome};
 pub use store::{
     EditResult, EmptyRecall, FilterReach, Got, Headline, ListOptions, ListPage, Memory, MemoryLink, MemoryStore,
-    MemorizeNeighbor, MemorizeResult, MergeCandidate, MemorySummary, RecallOptions, Recalled,
+    MemorizeNeighbor, MemorizeResult, MergeCandidate, MemorySummary, NearTag, RecallOptions, Recalled,
     ScoringConfig, Status, Superseded, TagCount, TagGroup,
 };

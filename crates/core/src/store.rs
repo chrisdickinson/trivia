@@ -1145,36 +1145,28 @@ impl MemoryStore {
         })
     }
 
+    /// Rename `old_tag` and every tag below it; returns the memories changed.
     pub fn rename_tag(&self, old_tag: &str, new_tag: &str) -> Result<usize> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, tags FROM memories WHERE tags LIKE ?1",
-        )?;
-        let pattern = format!("%\"{}\"%", old_tag.replace('"', "\"\""));
-        let rows: Vec<(i64, String)> = stmt
-            .query_map(params![pattern], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        let mut count = 0;
-        for (id, tags_json) in &rows {
-            let mut tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
-            if !tags.contains(&old_tag.to_string()) {
-                continue;
-            }
-            tags.retain(|t| t != old_tag);
-            if !tags.contains(&new_tag.to_string()) {
-                tags.push(new_tag.to_string());
-            }
-            let new_json = serde_json::to_string(&tags)?;
-            self.conn.execute(
-                "UPDATE memories SET tags = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![new_json, id],
-            )?;
-            count += 1;
+        match self.apply(&[Op::RenameTag { from: old_tag.into(), to: new_tag.into() }])?.pop() {
+            Some(Outcome::Retagged(n)) => Ok(n),
+            _ => unreachable!("RenameTag yields Retagged"),
         }
+    }
 
-        Ok(count)
+    /// For each of `tags` no active memory carries yet, existing tags it
+    /// likely duplicates: a typo or case variant (`projct:foo`, `Project:foo`),
+    /// or a bare segment of a longer tag (`foo`, `project:foo`).
+    pub fn near_duplicate_tags(&self, tags: &[String]) -> Result<Vec<NearTag>> {
+        let existing = self.list_tags(None)?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(tags
+            .iter()
+            .filter(|t| seen.insert(t.as_str()) && !existing.iter().any(|e| &e.tag == *t))
+            .filter_map(|t| {
+                let similar = near_tags(t, &existing);
+                (!similar.is_empty()).then(|| NearTag { tag: t.clone(), similar })
+            })
+            .collect())
     }
 
     /// Permanently delete a memory, its aliases, vectors and links.
@@ -1266,7 +1258,7 @@ fn purge(conn: &Connection, id: i64) -> Result<()> {
 const TAG_SEPARATORS: [char; 2] = ['/', ':'];
 
 /// `tag` is `parent` or sits below it (`parent/…`, `parent:…`).
-fn tag_within(tag: &str, parent: &str) -> bool {
+pub(crate) fn tag_within(tag: &str, parent: &str) -> bool {
     tag.strip_prefix(parent)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(TAG_SEPARATORS))
 }
@@ -1291,6 +1283,33 @@ fn similar_tags(filter: &str, tags: &[TagCount]) -> Vec<TagCount> {
         .collect();
     scored.sort_by(|a, b| (a.0, a.1, -a.2.count).cmp(&(b.0, b.1, -b.2.count)));
     scored.into_iter().take(5).map(|(_, _, tc)| tc.clone()).collect()
+}
+
+/// Up to three tags `tag` likely duplicates: equal ignoring case, within one
+/// edit for 5+ characters or two for 8+, or one being a bare segment that ends
+/// the other (`foo`, `project:foo`). Closest first, then most used.
+fn near_tags(tag: &str, existing: &[TagCount]) -> Vec<TagCount> {
+    let tag = tag.to_lowercase();
+    let max_edits = match tag.chars().count() {
+        ..5 => 0,
+        5..8 => 1,
+        _ => 2,
+    };
+    let ends_with_segment = |long: &str, bare: &str| {
+        !bare.contains(TAG_SEPARATORS)
+            && long.strip_suffix(bare).is_some_and(|head| head.ends_with(TAG_SEPARATORS))
+    };
+    let mut scored: Vec<(usize, &TagCount)> = existing
+        .iter()
+        .filter_map(|tc| {
+            let other = tc.tag.to_lowercase();
+            let edits = strsim::levenshtein(&tag, &other);
+            let segment = ends_with_segment(&other, &tag) || ends_with_segment(&tag, &other);
+            (edits <= max_edits || segment).then_some((if segment { 0 } else { edits }, tc))
+        })
+        .collect();
+    scored.sort_by_key(|&(edits, tc)| (edits, -tc.count));
+    scored.into_iter().take(3).map(|(_, tc)| tc.clone()).collect()
 }
 
 /// Group tags one level below `parent` (or at the top level), counting
@@ -1454,6 +1473,13 @@ pub struct ListPage {
 pub struct TagCount {
     pub tag: String,
     pub count: i64,
+}
+
+/// A tag not yet in use and the existing tags it likely duplicates.
+#[derive(Debug, Clone, Serialize)]
+pub struct NearTag {
+    pub tag: String,
+    pub similar: Vec<TagCount>,
 }
 
 #[derive(Debug, Clone)]
@@ -2368,6 +2394,31 @@ mod tests {
         assert_eq!(titles(&["spelunk".into()], None)?, ["inputs", "sibling"]);
         assert_eq!(titles(&["proj".into()], None)?, ["project"]);
         assert_eq!(titles(&["spelunk".into()], Some(&["spelunk/x".into()]))?, ["sibling"]);
+        Ok(())
+    }
+
+    #[test]
+    fn near_duplicate_tags_flags_typos_case_and_bare_segments() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        store.memorize("one", "a", &["project:frobnicator".into()], &axis(0))?;
+        store.memorize("two", "b", &["spelunk/x/inputs".into()], &axis(1))?;
+        store.memorize("three", "c", &["rust".into()], &axis(2))?;
+
+        let near = |t: &str| -> Result<Vec<String>> {
+            Ok(store
+                .near_duplicate_tags(&[t.into()])?
+                .into_iter()
+                .flat_map(|n| n.similar.into_iter().map(|tc| tc.tag))
+                .collect())
+        };
+        assert_eq!(near("projct:frobnicator")?, ["project:frobnicator"]);
+        assert_eq!(near("Project:Frobnicator")?, ["project:frobnicator"]);
+        assert_eq!(near("frobnicator")?, ["project:frobnicator"]);
+        assert_eq!(near("lang:rust")?, ["rust"]);
+        assert!(near("spelunk/x/outputs")?.is_empty(), "a sibling is not a duplicate");
+        assert!(near("project:frobnicator")?.is_empty(), "a tag in use is not new");
+        assert_eq!(near("Rust")?, ["rust"]);
+        assert!(near("rest")?.is_empty(), "tags under 5 characters must match but for case");
         Ok(())
     }
 
