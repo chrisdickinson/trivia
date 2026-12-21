@@ -13,6 +13,15 @@
       "author": {
         "name": "Chris Dickinson"
       }
+    },
+    {
+      "name": "bivious",
+      "description": "Stop hook that extracts durable memories from each session into trivia",
+      "version": "0.12.4",
+      "source": "./plugins/bivious",
+      "author": {
+        "name": "Chris Dickinson"
+      }
     }
   ]
 }
