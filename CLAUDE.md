@@ -32,7 +32,7 @@ cargo test -p trivia-core -- test_name
 
 ### `crates/core` (trivia-core)
 
-- **`changeset.rs`** — the single write path: `MemoryStore::apply(&[Op])` runs ops (memorize, edit, alias, link, merge, retire, restore, set root, set watermark) in one transaction. Public write methods are wrappers. Writing a memory's tags links it `derived_from` the root of each tag it carries or sits below (`memories.root_of`); declaring a root backfills those links.
+- **`changeset.rs`** — the single write path: `MemoryStore::apply(&[Op])` runs ops (memorize, create, edit, alias, link, merge, retire, restore, set root, rename tag, set stats, set watermark) in one transaction; import writes only through it. Public write methods are wrappers. Writing a memory's tags links it `derived_from` the root of each tag it carries or sits below (`memories.root_of`); declaring a root backfills those links.
 - **`store.rs`** — `MemoryStore` wrapping a single `rusqlite::Connection`. SQLite schema: `memories` table, `memory_vectors` (sqlite-vec, float[384] KNN via L2), `memory_links` (typed edges), `memory_fts` (FTS5 with porter stemmer, synced via triggers). Additive migration — no version table, `ADD COLUMN IF NOT EXISTS` pattern.
 - **`embedder.rs`** — `Embedder` wrapping `fastembed::TextEmbedding` (AllMiniLM-L6-V2, 384 dims). Embeds the **mnemonic**, not the content.
 - **`config.rs`** — `TriviaConfig` from `trivia.toml`, discovered by walking up from `CLAUDE_PLUGIN_ROOT` or CWD.

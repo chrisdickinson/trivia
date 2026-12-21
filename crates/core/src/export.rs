@@ -4,9 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::embedder::Embedder;
-use crate::changeset::{
-    Op, apply_in, assign_sid, claim_mnemonic, set_legacy_vector, set_mnemonic_vector,
-};
+use crate::changeset::{Op, Outcome, Stats, apply_in, resolve};
 use crate::store::MemoryStore;
 
 fn is_zero(n: &i64) -> bool {
@@ -351,16 +349,37 @@ impl MemoryStore {
         for (fm, content) in &files {
             let status = fm.status.as_deref().unwrap_or("active");
             let Some(id) = by_uuid(&fm.uuid)? else {
-                let id = insert_imported(conn, fm, content, embedder)?;
+                let create = Op::Create {
+                    uuid: fm.uuid.clone(),
+                    title: fm.mnemonic.clone(),
+                    content: content.clone(),
+                    tags: fm.tags.clone(),
+                    embedding: embedder.embed(&fm.mnemonic)?,
+                };
+                let [Outcome::Created(sid)] = &apply_in(conn, &[create])?[..] else {
+                    unreachable!("Create yields Created")
+                };
+                let key = format!("#{sid}");
+                let mut ops = Vec::new();
                 if fm.root_of.is_some() {
-                    apply_in(conn, &[Op::SetRoot { target: format!("#{}", sid_of(conn, id)?), tag: fm.root_of.clone() }])?;
+                    ops.push(Op::SetRoot { target: key.clone(), tag: fm.root_of.clone() });
                 }
                 for alias in &fm.mnemonics {
-                    if let Ok(mn_id) = claim_mnemonic(conn, id, alias, false) {
-                        set_mnemonic_vector(conn, mn_id, &embedder.embed(alias)?)?;
+                    // An alias another memory already owns stays with it.
+                    let taken: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM mnemonics WHERE text = ?1)",
+                        params![alias],
+                        |r| r.get(0),
+                    )?;
+                    if !taken {
+                        ops.push(Op::AddAlias { target: key.clone(), text: alias.clone(), embedding: embedder.embed(alias)? });
                     }
                 }
-                changes.push((id, None));
+                if status == "retired" {
+                    ops.push(Op::Retire { target: key.clone(), superseded_by: None });
+                }
+                apply_in(conn, &ops)?;
+                changes.push((resolve(conn, &key)?, None));
                 continue;
             };
 
@@ -419,6 +438,11 @@ impl MemoryStore {
         // Links: an imported memory's links to other imported memories match its file.
         let imported: std::collections::HashMap<&str, i64> =
             files.iter().zip(&changes).map(|((fm, _), (id, _))| (fm.uuid.as_str(), *id)).collect();
+        let keys: std::collections::HashMap<i64, String> = changes
+            .iter()
+            .map(|(id, _)| Ok((*id, format!("#{}", sid_of(conn, *id)?))))
+            .collect::<Result<_>>()?;
+        let mut ops = Vec::new();
         for ((fm, _), (source, what)) in files.iter().zip(changes.iter_mut()) {
             let source = *source;
             let want: Vec<(i64, &str, Option<&str>)> = fm
@@ -430,54 +454,58 @@ impl MemoryStore {
                 .prepare("SELECT target_id, link_type FROM memory_links WHERE source_id = ?1")?
                 .query_map(params![source], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<std::result::Result<_, _>>()?;
-            let mut changed = false;
+            let before = ops.len();
             for (target, link_type) in &have {
-                let in_scope = imported.values().any(|id| id == target);
+                let in_scope = keys.contains_key(target);
                 if in_scope && !want.iter().any(|(t, ty, _)| t == target && ty == link_type) {
-                    conn.execute(
-                        "DELETE FROM memory_links WHERE source_id = ?1 AND target_id = ?2 AND link_type = ?3",
-                        params![source, target, link_type],
-                    )?;
-                    changed = true;
+                    ops.push(Op::Unlink { source: keys[&source].clone(), target: keys[target].clone(), link_type: link_type.clone() });
                 }
             }
             for (target, link_type, created_at) in want {
-                changed |= conn.execute(
-                    "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type, created_at)
-                     VALUES (?1, ?2, ?3, COALESCE(?4, datetime('now')))",
-                    params![source, target, link_type, created_at],
-                )? > 0;
+                if !have.iter().any(|(t, ty)| *t == target && ty == link_type) {
+                    ops.push(Op::Link {
+                        source: keys[&source].clone(),
+                        target: keys[&target].clone(),
+                        link_type: link_type.into(),
+                        created_at: created_at.map(Into::into),
+                    });
+                }
             }
-            if let (true, Some(what)) = (changed, what.as_mut()) {
+            if let (true, Some(what)) = (ops.len() > before, what.as_mut()) {
                 what.push("links");
             }
         }
 
-        // Stats follow the file whenever anything else about the memory changed.
+        // Stats follow the file for created memories, and whenever anything
+        // else about the memory changed.
         for ((fm, _), (id, what)) in files.iter().zip(&changes) {
             match what {
                 None => {
                     result.created += 1;
                     result.plan.push(format!("create {}", fm.mnemonic));
                 }
-                Some(what) if what.is_empty() => result.unchanged += 1,
+                Some(what) if what.is_empty() => {
+                    result.unchanged += 1;
+                    continue;
+                }
                 Some(what) => {
-                    conn.execute(
-                        "UPDATE memories SET
-                            created_at = COALESCE(?1, created_at), updated_at = COALESCE(?2, datetime('now')),
-                            recall_count = ?3, last_recalled_at = ?4,
-                            useful_count = ?5, not_useful_count = ?6
-                         WHERE id = ?7",
-                        params![
-                            fm.created_at, fm.updated_at, fm.recall_count, fm.last_recalled_at,
-                            fm.useful_count, fm.not_useful_count, id
-                        ],
-                    )?;
                     result.updated += 1;
                     result.plan.push(format!("update {}: {}", fm.mnemonic, what.join(", ")));
                 }
             }
+            ops.push(Op::SetStats {
+                target: keys[id].clone(),
+                stats: Stats {
+                    created_at: fm.created_at.clone(),
+                    updated_at: fm.updated_at.clone(),
+                    recall_count: fm.recall_count,
+                    last_recalled_at: fm.last_recalled_at.clone(),
+                    useful_count: fm.useful_count,
+                    not_useful_count: fm.not_useful_count,
+                },
+            });
         }
+        apply_in(conn, &ops)?;
 
         if opts.prune {
             let mut stmt = conn.prepare("SELECT id, title, uuid, tags FROM memories WHERE status = 'active'")?;
@@ -504,33 +532,6 @@ impl MemoryStore {
 
 fn sid_of(conn: &rusqlite::Connection, id: i64) -> Result<String> {
     Ok(conn.query_row("SELECT sid FROM memories WHERE id = ?1", params![id], |r| r.get(0))?)
-}
-
-/// Insert a memory from its file, keeping its uuid and stats.
-fn insert_imported(conn: &rusqlite::Connection, fm: &Frontmatter, content: &str, embedder: &mut Embedder) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO memories
-            (uuid, mnemonic, title, content, tags, status, retired_at,
-             created_at, updated_at, recall_count, last_recalled_at,
-             useful_count, not_useful_count)
-         VALUES (?1, ?2, ?2, ?3, ?4, ?5, CASE WHEN ?5 = 'retired' THEN datetime('now') END,
-             COALESCE(?6, datetime('now')), COALESCE(?7, datetime('now')),
-             ?8, ?9, ?10, ?11)",
-        params![
-            fm.uuid, fm.mnemonic, content, serde_json::to_string(&fm.tags)?,
-            fm.status.as_deref().unwrap_or("active"),
-            fm.created_at, fm.updated_at,
-            fm.recall_count, fm.last_recalled_at,
-            fm.useful_count, fm.not_useful_count
-        ],
-    )?;
-    let id = conn.last_insert_rowid();
-    assign_sid(conn, id)?;
-    let embedding = embedder.embed(&fm.mnemonic)?;
-    let mn_id = claim_mnemonic(conn, id, &fm.mnemonic, false)?;
-    set_mnemonic_vector(conn, mn_id, &embedding)?;
-    set_legacy_vector(conn, id, &embedding)?;
-    Ok(id)
 }
 
 enum Parsed {
@@ -808,6 +809,26 @@ mod tests {
         assert_eq!(r.plan, vec!["update project design: tags".to_string()]);
         let mem = store2.get_memory_by_mnemonic("project design")?.unwrap();
         assert!(mem.tags.contains(&"design".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_links_new_memories_to_roots() -> Result<()> {
+        let store = make_store_with_data()?;
+        let dir = TempDir::new()?;
+        store.export(dir.path(), None)?;
+
+        let store2 = MemoryStore::in_memory()?;
+        store2.memorize("api root", "root", &[], &[0.3; 384])?;
+        store2.set_root("api root", Some("api"))?;
+        store2.import(dir.path(), &mut Embedder::new()?)?;
+        let roots: Vec<String> = store2
+            .get_links("api endpoints")?
+            .into_iter()
+            .filter(|l| l.link_type == "derived_from")
+            .map(|l| l.target_mnemonic)
+            .collect();
+        assert_eq!(roots, ["api root"]);
         Ok(())
     }
 
