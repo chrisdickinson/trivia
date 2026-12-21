@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stop hook: ingest the session's new transcript entries into trivia.
+#
+# Returns at once; the ingest runs detached and logs to bivious.log.
+# The extraction command runs with BIVIOUS_ACTIVE=1, so its own Stop is a no-op.
+set -euo pipefail
+
+[ -n "${BIVIOUS_ACTIVE:-}" ] && exit 0
+
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/trivia"
+mkdir -p "$LOG_DIR"
+INPUT="$(cat)"
+
+(
+  BIN="$("$PLUGIN_ROOT/scripts/install" --print-path)"
+  exec "$BIN" ingest --hook <<<"$INPUT"
+) </dev/null >>"$LOG_DIR/bivious.log" 2>&1 &
+disown

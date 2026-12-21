@@ -201,6 +201,39 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Extract memories from the part of a Claude Code session transcript not yet ingested
+    Ingest {
+        /// Session id; the watermark and lock are kept per session
+        #[arg(long, required_unless_present = "hook")]
+        session_id: Option<String>,
+        /// Read session_id, transcript_path and cwd from Claude Code hook JSON on stdin
+        #[arg(long)]
+        hook: bool,
+        /// Transcript JSONL (default: ~/.claude/projects/*/<session-id>.jsonl)
+        #[arg(long)]
+        transcript: Option<PathBuf>,
+        /// Only entries after this RFC 3339 time (default: the session's watermark)
+        #[arg(long)]
+        since: Option<String>,
+        /// Only entries up to this RFC 3339 time (default: now)
+        #[arg(long)]
+        until: Option<String>,
+        /// Extraction command; gets the prompt and transcript on stdin, prints a JSON array
+        #[arg(long, default_value = trivia_cli::ingest::DEFAULT_SHELL)]
+        shell: String,
+        /// Replace the built-in extraction prompt
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Directory the session ran in, for the `project:` tag (default: current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Extra tags for every memory
+        #[arg(long, short)]
+        tag: Vec<String>,
+        /// Print candidates without writing them or moving the watermark
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage users, providers, and identity links
     Admin {
         #[command(subcommand)]
@@ -329,6 +362,45 @@ fn main() -> Result<()> {
             }));
             store.apply(&ops)?;
             eprintln!("Memorized: {mnemonic}");
+        }
+        Command::Ingest {
+            mut session_id,
+            hook,
+            mut transcript,
+            since,
+            until,
+            shell,
+            prompt_file,
+            mut cwd,
+            tag,
+            dry_run,
+        } => {
+            if hook {
+                let input: serde_json::Value = serde_json::from_reader(io::stdin())?;
+                let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                session_id = session_id.or(field("session_id"));
+                transcript = transcript.or(field("transcript_path").map(PathBuf::from));
+                cwd = cwd.or(field("cwd").map(PathBuf::from));
+            }
+            let session_id = session_id.ok_or_else(|| anyhow::anyhow!("no session_id in hook input"))?;
+            let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
+            let mut tags = vec!["source:bivious".to_string()];
+            tags.extend(trivia_cli::ingest::project_tag(&cwd));
+            let tags = TriviaConfig::merge_tags(&config.memorize.tags, &[tags, tag].concat());
+            trivia_cli::ingest::run(
+                &store,
+                &mut embedder,
+                trivia_cli::ingest::Options {
+                    session_id,
+                    transcript,
+                    since,
+                    until,
+                    shell,
+                    prompt_file,
+                    tags,
+                    dry_run,
+                },
+            )?;
         }
         Command::Recall {
             query,

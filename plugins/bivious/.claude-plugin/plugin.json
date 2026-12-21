@@ -1,0 +1,10 @@
+{
+  "name": "bivious",
+  "description": "Stop hook that extracts durable memories from each session into trivia",
+  "version": "0.12.4",
+  "author": {
+    "name": "Chris Dickinson"
+  },
+  "repository": "https://github.com/chrisdickinson/trivia",
+  "license": "MIT"
+}

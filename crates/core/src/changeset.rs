@@ -50,6 +50,8 @@ pub enum Op {
     /// Rename tag `from`, and every tag below it, to `to` on all memories,
     /// retired ones included; a root of `from` (or below) moves with it.
     RenameTag { from: String, to: String },
+    /// Record that transcript entries of `session_id` up to `until` are ingested.
+    SetWatermark { session_id: String, until: String },
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +222,14 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
             Ok(Outcome::Done)
         }
         Op::RenameTag { from, to } => rename_tag(conn, from, to).map(Outcome::Retagged),
+        Op::SetWatermark { session_id, until } => {
+            conn.execute(
+                "INSERT INTO ingest_watermarks (session_id, until_ts) VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET until_ts = ?2, updated_at = datetime('now')",
+                params![session_id, until],
+            )?;
+            Ok(Outcome::Done)
+        }
     }
 }
 
@@ -684,6 +694,20 @@ mod tests {
         store.set_root("r2", Some("b"))?;
         assert!(store.rename_tag("a", "b").is_err());
         assert_eq!(store.get_memory_by_mnemonic("m")?.unwrap().tags, ["a"], "nothing changed");
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_commits_with_its_memories() -> Result<()> {
+        let store = MemoryStore::in_memory()?;
+        let mark = |until: &str| Op::SetWatermark { session_id: "s".into(), until: until.into() };
+        assert_eq!(store.ingest_watermark("s")?, None);
+        store.apply(&[memorize("a", &[], 0), mark("t1")])?;
+        assert_eq!(store.ingest_watermark("s")?.as_deref(), Some("t1"));
+
+        let bad = Op::Link { source: "a".into(), target: "missing".into(), link_type: "related".into() };
+        assert!(store.apply(&[memorize("b", &[], 1), bad, mark("t2")]).is_err());
+        assert_eq!(store.ingest_watermark("s")?.as_deref(), Some("t1"), "a failed write keeps the watermark");
         Ok(())
     }
 

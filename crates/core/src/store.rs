@@ -405,6 +405,15 @@ impl MemoryStore {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_root_of ON memories(root_of) WHERE root_of IS NOT NULL;"
         )?;
 
+        // --- Transcript ingest watermarks ---
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ingest_watermarks (
+                session_id TEXT PRIMARY KEY,
+                until_ts TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );"
+        )?;
+
         // --- Auth tables migration ---
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS users (
@@ -473,6 +482,18 @@ impl MemoryStore {
         )?;
 
         Ok(())
+    }
+
+    /// Timestamp of the last transcript entry ingested for `session_id`.
+    pub fn ingest_watermark(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT until_ts FROM ingest_watermarks WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Get all mnemonic texts for a memory.

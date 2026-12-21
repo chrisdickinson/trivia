@@ -56,6 +56,7 @@ trivia export <directory> [--tag <tag>...]
 trivia import <directory>
 trivia list-tags [--json]
 trivia automerge [--threshold 0.25] [--dry-run]
+trivia ingest --session-id <id> [--transcript <path>] [--since <ts>] [--until <ts>] [--shell <cmd>] [--dry-run]
 trivia www [--port 3000]
 trivia mcp
 ```
@@ -96,6 +97,16 @@ tags = ["my-project"]
 
 Config discovery walks up from CWD (or `CLAUDE_PLUGIN_ROOT`) to find the nearest `trivia.toml`. CLI flags are additive with config tags.
 
+## Session ingest (bivious)
+
+The `bivious` plugin adds a `Stop` hook that runs `trivia ingest` after each turn, detached, to save durable facts from the session:
+
+```bash
+claude plugin install bivious
+```
+
+`trivia ingest` reads the transcript entries newer than the session's watermark, pipes them with an extraction prompt to `--shell` (default: `claude --model sonnet -p` with hooks, plugins, MCP and tools off), and memorizes the JSON array it prints, tagged `source:bivious` and `project:<repo>`. The memories and the new watermark commit together; a failed or unparsable extraction writes nothing, so the slice is retried on the next `Stop`. One ingest runs per session at a time. Logs go to `~/.cache/trivia/bivious.log`.
+
 ## Web UI
 
 Start with `trivia www` and open `http://localhost:3000`. Features:
@@ -120,6 +131,7 @@ SQLite with [sqlite-vec](https://github.com/asg017/sqlite-vec) for vector search
 
 - `TRIVIA_DB` — database path (overrides config and default)
 - `CLAUDE_PLUGIN_ROOT` — plugin root for config discovery
+- `BIVIOUS_ACTIVE` — set in the extraction command's environment; the bivious `Stop` hook does nothing when it is set
 
 ## License
 
