@@ -24,6 +24,9 @@ pub enum Op {
         embedding: Vec<f32>,
         auto_merge: bool,
     },
+    /// Insert a memory under `uuid` with no merging or neighbour links, as
+    /// import does. `title` must be free; `embedding` is of it.
+    Create { uuid: String, title: String, content: String, tags: Vec<String>, embedding: Vec<f32> },
     SetContent { target: String, content: String },
     Append { target: String, text: String },
     SetTags { target: String, tags: Vec<String> },
@@ -32,7 +35,8 @@ pub enum Op {
     Rename { target: String, new_title: String, embedding: Vec<f32> },
     AddAlias { target: String, text: String, embedding: Vec<f32> },
     RemoveAlias { target: String, text: String },
-    Link { source: String, target: String, link_type: String },
+    /// `created_at` (SQLite TEXT) defaults to now; an existing link keeps its own.
+    Link { source: String, target: String, link_type: String, created_at: Option<String> },
     Unlink { source: String, target: String, link_type: String },
     /// `keep` absorbs `discard`'s content, tags, aliases and links; `discard` is
     /// retired as superseded by `keep`. `embedding` is of `keep`'s title.
@@ -52,6 +56,20 @@ pub enum Op {
     RenameTag { from: String, to: String },
     /// Record that transcript entries of `session_id` up to `until` are ingested.
     SetWatermark { session_id: String, until: String },
+    /// Overwrite recall and rating stats and timestamps.
+    SetStats { target: String, stats: Stats },
+}
+
+/// A memory's usage stats. Timestamps are SQLite TEXT; `created_at: None`
+/// keeps the current value, `updated_at: None` sets now.
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub recall_count: i64,
+    pub last_recalled_at: Option<String>,
+    pub useful_count: i64,
+    pub not_useful_count: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +77,8 @@ pub enum Outcome {
     Memorized(MemorizeResult),
     /// Memories changed by `RenameTag`.
     Retagged(usize),
+    /// Short id of the memory `Create` inserted.
+    Created(String),
     Done,
 }
 
@@ -81,6 +101,15 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
     match op {
         Op::Memorize { mnemonic, content, tags, embedding, auto_merge } => {
             memorize(conn, mnemonic, content, tags, embedding, *auto_merge).map(Outcome::Memorized)
+        }
+        Op::Create { uuid, title, content, tags, embedding } => {
+            let id = insert_memory(conn, uuid, title, content, tags)?;
+            let mn_id = claim_mnemonic(conn, id, title, false)?;
+            set_mnemonic_vector(conn, mn_id, embedding)?;
+            set_legacy_vector(conn, id, embedding)?;
+            link_roots(conn, id)?;
+            let sid = conn.query_row("SELECT sid FROM memories WHERE id = ?1", params![id], |r| r.get(0))?;
+            Ok(Outcome::Created(sid))
         }
         Op::SetContent { target, content } => {
             let id = resolve(conn, target)?;
@@ -153,12 +182,13 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
             }
             Ok(Outcome::Done)
         }
-        Op::Link { source, target, link_type } => {
+        Op::Link { source, target, link_type, created_at } => {
             let s = resolve(conn, source).map_err(|_| anyhow!("source not found: {source}"))?;
             let t = resolve(conn, target).map_err(|_| anyhow!("target not found: {target}"))?;
             conn.execute(
-                "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type) VALUES (?1, ?2, ?3)",
-                params![s, t, link_type],
+                "INSERT OR IGNORE INTO memory_links (source_id, target_id, link_type, created_at)
+                 VALUES (?1, ?2, ?3, COALESCE(?4, datetime('now')))",
+                params![s, t, link_type, created_at],
             )?;
             Ok(Outcome::Done)
         }
@@ -227,6 +257,20 @@ fn apply_op(conn: &Connection, op: &Op) -> Result<Outcome> {
                 "INSERT INTO ingest_watermarks (session_id, until_ts) VALUES (?1, ?2)
                  ON CONFLICT(session_id) DO UPDATE SET until_ts = ?2, updated_at = datetime('now')",
                 params![session_id, until],
+            )?;
+            Ok(Outcome::Done)
+        }
+        Op::SetStats { target, stats } => {
+            let id = resolve(conn, target)?;
+            conn.execute(
+                "UPDATE memories SET
+                    created_at = COALESCE(?1, created_at), updated_at = COALESCE(?2, datetime('now')),
+                    recall_count = ?3, last_recalled_at = ?4, useful_count = ?5, not_useful_count = ?6
+                 WHERE id = ?7",
+                params![
+                    stats.created_at, stats.updated_at, stats.recall_count, stats.last_recalled_at,
+                    stats.useful_count, stats.not_useful_count, id
+                ],
             )?;
             Ok(Outcome::Done)
         }
@@ -415,11 +459,11 @@ pub(crate) fn assign_sid(conn: &Connection, id: i64) -> Result<()> {
     Err(anyhow!("no free short id for uuid {uuid}"))
 }
 
-/// Insert a memory row with a fresh uuid and short id; returns its id.
-pub(crate) fn insert_memory(conn: &Connection, title: &str, content: &str, tags: &[String]) -> Result<i64> {
+/// Insert a memory row and give it a short id; returns its id.
+fn insert_memory(conn: &Connection, uuid: &str, title: &str, content: &str, tags: &[String]) -> Result<i64> {
     conn.execute(
         "INSERT INTO memories (mnemonic, title, content, tags, uuid) VALUES (?1, ?1, ?2, ?3, ?4)",
-        params![title, content, serde_json::to_string(tags)?, Uuid::new_v4().to_string()],
+        params![title, content, serde_json::to_string(tags)?, uuid],
     )?;
     let id = conn.last_insert_rowid();
     assign_sid(conn, id)?;
@@ -535,7 +579,7 @@ fn memorize(
             )?;
             (id, status == "retired")
         }
-        None => (insert_memory(conn, mnemonic, content, tags)?, false),
+        None => (insert_memory(conn, &Uuid::new_v4().to_string(), mnemonic, content, tags)?, false),
     };
     let mn_id = claim_mnemonic(conn, memory_id, mnemonic, false)?;
     set_mnemonic_vector(conn, mn_id, embedding)?;
@@ -705,7 +749,7 @@ mod tests {
         store.apply(&[memorize("a", &[], 0), mark("t1")])?;
         assert_eq!(store.ingest_watermark("s")?.as_deref(), Some("t1"));
 
-        let bad = Op::Link { source: "a".into(), target: "missing".into(), link_type: "related".into() };
+        let bad = Op::Link { source: "a".into(), target: "missing".into(), link_type: "related".into(), created_at: None };
         assert!(store.apply(&[memorize("b", &[], 1), bad, mark("t2")]).is_err());
         assert_eq!(store.ingest_watermark("s")?.as_deref(), Some("t1"), "a failed write keeps the watermark");
         Ok(())
@@ -719,6 +763,7 @@ mod tests {
             source: source.into(),
             target: target.into(),
             link_type: "derived_from".into(),
+            created_at: None,
         };
 
         store.apply(&[memorize("a", &[], 1), link("a", "target"), memorize("b", &[], 2), link("b", "a")])?;

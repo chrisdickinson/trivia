@@ -438,6 +438,7 @@ async fn memorize_all(app: &AppState, claims: &TokenClaims, inputs: &[MemorizeIn
             source: input.mnemonic.clone(),
             target: l.target.clone(),
             link_type: l.link_type.clone(),
+            created_at: None,
         }));
     }
     drop(embedder);

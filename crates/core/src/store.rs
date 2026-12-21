@@ -557,7 +557,7 @@ impl MemoryStore {
     }
 
     pub fn link(&self, source: &str, target: &str, link_type: &str) -> Result<()> {
-        self.apply(&[Op::Link { source: source.into(), target: target.into(), link_type: link_type.into() }])?;
+        self.apply(&[Op::Link { source: source.into(), target: target.into(), link_type: link_type.into(), created_at: None }])?;
         Ok(())
     }
 

@@ -359,6 +359,7 @@ fn main() -> Result<()> {
                 source: mnemonic.clone(),
                 target,
                 link_type: link_type.clone(),
+                created_at: None,
             }));
             store.apply(&ops)?;
             eprintln!("Memorized: {mnemonic}");
