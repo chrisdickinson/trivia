@@ -8,7 +8,7 @@
     {
       "name": "trivia",
       "description": "Semantic memory for Claude Code — memorize and recall project context",
-      "version": "0.12.4",
+      "version": "0.13.0",
       "source": "./",
       "author": {
         "name": "Chris Dickinson"
@@ -17,7 +17,7 @@
     {
       "name": "bivious",
       "description": "Stop hook that extracts durable memories from each session into trivia",
-      "version": "0.12.4",
+      "version": "0.13.0",
       "source": "./plugins/bivious",
       "author": {
         "name": "Chris Dickinson"
