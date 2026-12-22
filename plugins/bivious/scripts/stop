@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Stop hook: ingest the session's new transcript entries into trivia.
 #
-# Returns at once; the ingest runs detached and logs to bivious.log.
+# Returns at once; the ingest runs detached and logs to bivious.log. It waits
+# until the session has had no Stop for BIVIOUS_DEBOUNCE (default 10m), so a
+# working session costs one extraction per pause, not one per turn.
 # The extraction command runs with BIVIOUS_ACTIVE=1, so its own Stop is a no-op.
 set -euo pipefail
 
@@ -14,6 +16,6 @@ INPUT="$(cat)"
 
 (
   BIN="$("$PLUGIN_ROOT/scripts/install" --print-path)"
-  exec "$BIN" ingest --hook <<<"$INPUT"
+  exec "$BIN" ingest --hook --debounce "${BIVIOUS_DEBOUNCE:-10m}" <<<"$INPUT"
 ) </dev/null >>"$LOG_DIR/bivious.log" 2>&1 &
 disown

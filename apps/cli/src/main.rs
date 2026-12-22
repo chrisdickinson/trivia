@@ -233,6 +233,10 @@ enum Command {
         /// Print candidates without writing them or moving the watermark
         #[arg(long)]
         dry_run: bool,
+        /// Wait until no ingest of this session has been requested for this long
+        /// (e.g. `10m`); a request while waiting restarts the wait
+        #[arg(long, default_value = "0s")]
+        debounce: jiff::SignedDuration,
     },
     /// Manage users, providers, and identity links
     Admin {
@@ -317,6 +321,57 @@ fn load_config() -> TriviaConfig {
         .unwrap_or_default()
 }
 
+/// `trivia ingest`, kept apart from `main` so a debounced wait loads no model
+/// and opens no database until it ingests.
+fn ingest(command: Command, config: &TriviaConfig) -> Result<()> {
+    let Command::Ingest {
+        mut session_id,
+        hook,
+        mut transcript,
+        since,
+        until,
+        shell,
+        prompt_file,
+        mut cwd,
+        tag,
+        dry_run,
+        debounce,
+    } = command
+    else {
+        unreachable!()
+    };
+    if hook {
+        let input: serde_json::Value = serde_json::from_reader(io::stdin())?;
+        let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        session_id = session_id.or(field("session_id"));
+        transcript = transcript.or(field("transcript_path").map(PathBuf::from));
+        cwd = cwd.or(field("cwd").map(PathBuf::from));
+    }
+    let session_id = session_id.ok_or_else(|| anyhow::anyhow!("no session_id in hook input"))?;
+    let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
+    let mut tags = vec!["source:bivious".to_string()];
+    tags.extend(trivia_cli::ingest::project_tag(&cwd));
+    let tags = TriviaConfig::merge_tags(&config.memorize.tags, &[tags, tag].concat());
+    let opts = trivia_cli::ingest::Options {
+        session_id,
+        transcript,
+        since,
+        until,
+        shell,
+        prompt_file,
+        tags,
+        dry_run,
+        debounce: debounce.try_into().map_err(|_| anyhow::anyhow!("--debounce must not be negative"))?,
+    };
+    trivia_cli::ingest::run(opts, || {
+        let mut store = MemoryStore::new(&db_path(config))?;
+        if !config.recall.tags.is_empty() {
+            store.set_boost_tags(config.recall.tags.clone());
+        }
+        Ok((store, Embedder::new()?))
+    })
+}
+
 fn main() -> Result<()> {
     let config = load_config();
 
@@ -332,6 +387,9 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    if let Command::Ingest { .. } = cli.command {
+        return ingest(cli.command, &config);
+    }
     let mut store = MemoryStore::new(&db_path(&config))?;
     if !config.recall.tags.is_empty() {
         store.set_boost_tags(config.recall.tags.clone());
@@ -364,45 +422,7 @@ fn main() -> Result<()> {
             store.apply(&ops)?;
             eprintln!("Memorized: {mnemonic}");
         }
-        Command::Ingest {
-            mut session_id,
-            hook,
-            mut transcript,
-            since,
-            until,
-            shell,
-            prompt_file,
-            mut cwd,
-            tag,
-            dry_run,
-        } => {
-            if hook {
-                let input: serde_json::Value = serde_json::from_reader(io::stdin())?;
-                let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_string);
-                session_id = session_id.or(field("session_id"));
-                transcript = transcript.or(field("transcript_path").map(PathBuf::from));
-                cwd = cwd.or(field("cwd").map(PathBuf::from));
-            }
-            let session_id = session_id.ok_or_else(|| anyhow::anyhow!("no session_id in hook input"))?;
-            let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
-            let mut tags = vec!["source:bivious".to_string()];
-            tags.extend(trivia_cli::ingest::project_tag(&cwd));
-            let tags = TriviaConfig::merge_tags(&config.memorize.tags, &[tags, tag].concat());
-            trivia_cli::ingest::run(
-                &store,
-                &mut embedder,
-                trivia_cli::ingest::Options {
-                    session_id,
-                    transcript,
-                    since,
-                    until,
-                    shell,
-                    prompt_file,
-                    tags,
-                    dry_run,
-                },
-            )?;
-        }
+        Command::Ingest { .. } => unreachable!("handled before the embedder loads"),
         Command::Recall {
             query,
             limit,

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
@@ -29,6 +30,8 @@ pub struct Options {
     pub prompt_file: Option<PathBuf>,
     pub tags: Vec<String>,
     pub dry_run: bool,
+    /// Ingest only once the session has gone this long without another run being requested.
+    pub debounce: Duration,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -46,24 +49,102 @@ pub struct Chunk {
     pub until: String,
 }
 
-pub fn run(store: &MemoryStore, embedder: &mut Embedder, opts: Options) -> Result<()> {
-    let _lock = match lock(&opts.session_id)? {
-        Some(lock) => lock,
-        None => {
-            eprintln!("ingest: {} is already being ingested", opts.session_id);
-            return Ok(());
+/// Ingest `opts.session_id` once it has been quiet for `opts.debounce`. `open`
+/// runs only when an ingest does, so a waiting process holds no model or database.
+pub fn run(opts: Options, open: impl FnOnce() -> Result<(MemoryStore, Embedder)>) -> Result<()> {
+    let files = SessionFiles::new(&opts.session_id)?;
+    let mut open = Some(open);
+    let mut opened: Option<(MemoryStore, Embedder)> = None;
+    let ran = debounced(&files, opts.debounce, || {
+        if opened.is_none() {
+            opened = Some((open.take().expect("opened once"))()?);
         }
-    };
-    let transcript = match opts.transcript {
-        Some(p) => p,
+        let (store, embedder) = opened.as_mut().expect("just opened");
+        ingest(store, embedder, &opts)
+    })?;
+    if !ran {
+        eprintln!("ingest: {} is already waiting or running", opts.session_id);
+    }
+    Ok(())
+}
+
+/// Request a run, then, unless another process already holds the session, wait
+/// until no run has been requested for `debounce` and call `work`. Requests that
+/// arrive while `work` runs get another round. Returns whether this process ran.
+fn debounced(files: &SessionFiles, debounce: Duration, mut work: impl FnMut() -> Result<()>) -> Result<bool> {
+    files.request()?;
+    let mut ran = false;
+    loop {
+        let Some(_lock) = files.try_lock()? else { return Ok(ran) };
+        let started = loop {
+            let now = SystemTime::now();
+            match (files.requested()? + debounce).duration_since(now) {
+                Ok(wait) if !wait.is_zero() => std::thread::sleep(wait),
+                _ => break now,
+            }
+        };
+        work()?;
+        ran = true;
+        drop(_lock);
+        // Checked after unlocking: a request that found the lock held is seen here.
+        if files.requested()? <= started {
+            return Ok(ran);
+        }
+    }
+}
+
+/// Per-session files: `<id>.request`, whose mtime is the last time a run was
+/// requested, and `<id>.lock`, held by the one process waiting or ingesting. The
+/// OS releases the lock when that process exits, however it exits.
+struct SessionFiles {
+    request: PathBuf,
+    lock: PathBuf,
+}
+
+impl SessionFiles {
+    fn new(session_id: &str) -> Result<Self> {
+        let dir = dirs::cache_dir().ok_or_else(|| anyhow!("no cache directory"))?.join("trivia/ingest");
+        Self::in_dir(&dir, session_id)
+    }
+
+    fn in_dir(dir: &Path, session_id: &str) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let name: String =
+            session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        Ok(Self { request: dir.join(format!("{name}.request")), lock: dir.join(format!("{name}.lock")) })
+    }
+
+    fn request(&self) -> Result<()> {
+        let file = File::options().create(true).truncate(false).write(true).open(&self.request)?;
+        file.set_modified(SystemTime::now())?;
+        Ok(())
+    }
+
+    fn requested(&self) -> Result<SystemTime> {
+        Ok(std::fs::metadata(&self.request)?.modified()?)
+    }
+
+    fn try_lock(&self) -> Result<Option<File>> {
+        let file = File::options().create(true).truncate(false).write(true).open(&self.lock)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
+fn ingest(store: &MemoryStore, embedder: &mut Embedder, opts: &Options) -> Result<()> {
+    let transcript = match &opts.transcript {
+        Some(p) => p.clone(),
         None => find_transcript(&opts.session_id)?,
     };
-    let since = match opts.since {
-        Some(s) => Some(s),
+    let since = match &opts.since {
+        Some(s) => Some(s.clone()),
         None => store.ingest_watermark(&opts.session_id)?,
     };
     let since = since.map(|s| parse_ts(&s)).transpose()?;
-    let until = opts.until.map(|s| parse_ts(&s)).transpose()?.unwrap_or_else(Timestamp::now);
+    let until = opts.until.as_deref().map(parse_ts).transpose()?.unwrap_or_else(Timestamp::now);
     let prompt = match &opts.prompt_file {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
         None => PROMPT.to_string(),
@@ -104,20 +185,6 @@ pub fn run(store: &MemoryStore, embedder: &mut Embedder, opts: Options) -> Resul
         eprintln!("ingest: {} memories through {}", candidates.len(), chunk.until);
     }
     Ok(())
-}
-
-/// Hold an exclusive lock for `session_id`, or `None` if another process does.
-/// The OS releases it when the process exits, however it exits.
-fn lock(session_id: &str) -> Result<Option<File>> {
-    let dir = dirs::cache_dir().ok_or_else(|| anyhow!("no cache directory"))?.join("trivia/ingest");
-    std::fs::create_dir_all(&dir)?;
-    let name: String = session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let file = File::create(dir.join(format!("{name}.lock")))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
 }
 
 fn find_transcript(session_id: &str) -> Result<PathBuf> {
@@ -323,6 +390,50 @@ not json
             ["2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z", "2026-01-01T00:00:05Z"],
             "an oversized entry gets its own chunk; small ones share"
         );
+    }
+
+    #[test]
+    fn debounce_coalesces_requests_into_one_run() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("trivia-debounce-{}", std::process::id()));
+        let files = SessionFiles::in_dir(&dir, "s")?;
+        let debounce = Duration::from_millis(300);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let begin = std::time::Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let waiter = scope.spawn(|| {
+                debounced(&files, debounce, || {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            let other = SessionFiles::in_dir(&dir, "s")?;
+            assert!(!debounced(&other, debounce, || panic!("the waiter runs it"))?, "a second request defers");
+            assert!(waiter.join().unwrap()?);
+            Ok(())
+        })?;
+        assert_eq!(runs.into_inner(), 1);
+        assert!(begin.elapsed() >= Duration::from_millis(450), "the second request restarted the wait");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_during_a_run_gets_another_round() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("trivia-rerun-{}", std::process::id()));
+        let files = SessionFiles::in_dir(&dir, "s")?;
+        let mut runs = 0;
+        debounced(&files, Duration::ZERO, || {
+            runs += 1;
+            if runs == 1 {
+                std::thread::sleep(Duration::from_millis(5));
+                SessionFiles::in_dir(&dir, "s")?.request()?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(runs, 2);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

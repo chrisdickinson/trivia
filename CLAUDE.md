@@ -42,7 +42,7 @@ cargo test -p trivia-core -- test_name
 
 - **`main.rs`** — Clap CLI. Auto-detects MCP mode when stdin is not a TTY and no args given. DB path: `TRIVIA_DB` env > config > `~/.claude/trivia.db`.
 - **`mcp.rs`** — MCP server via `tower-mcp` + `StdioTransport`. Tools: memorize (with `links`), memorize_many, recall, list, get, rate, link, merge, edit, rename-tag, export, import, list-tags. Uses `Arc<Mutex<MemoryStore>>` / `Arc<Mutex<Embedder>>` for async.
-- **`ingest.rs`** — `trivia ingest`: renders transcript entries past the session's watermark (`ingest_watermarks`, written by `Op::SetWatermark` in the same `apply` as the memories), pipes them to an extraction command, memorizes the JSON array it prints. Driven by the `bivious` plugin's `Stop` hook (`plugins/bivious/`), whose `scripts/install` symlinks the root one; its plugin.json version must match the workspace's (`tests/plugin_versions.rs`).
+- **`ingest.rs`** — `trivia ingest`: renders transcript entries past the session's watermark (`ingest_watermarks`, written by `Op::SetWatermark` in the same `apply` as the memories), pipes them to an extraction command, memorizes the JSON array it prints. `--debounce` makes one process per session wait (per-session `.request` mtime + `.lock`) until no run has been requested for that long, then load the model and ingest. Driven by the `bivious` plugin's `Stop` hook (`plugins/bivious/`), whose `scripts/install` symlinks the root one; its plugin.json version must match the workspace's (`tests/plugin_versions.rs`).
 - **`www.rs`** — Axum REST API. Static files embedded at compile time via `include_dir!("www/dist")` with SPA fallback.
 
 ### `apps/cli/www` (React web UI)
