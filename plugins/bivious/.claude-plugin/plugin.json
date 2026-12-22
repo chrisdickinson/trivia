@@ -1,7 +1,7 @@
 {
   "name": "bivious",
   "description": "Stop hook that extracts durable memories from each session into trivia",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "author": {
     "name": "Chris Dickinson"
   },
