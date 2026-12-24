@@ -27,3 +27,9 @@ investigation root and are scored from each run's database: every finding saved
 once with its edge, every memory under a tag linked to the tag's root, and a
 finding whose link target is misspelled ending up saved once and linked to the
 real root.
+
+`one_process`, `one_debug` and `one_decision` each save a single-topic note and
+score 1/n for n memories created, so splitting one topic lowers the score.
+`subsystem_notes` (many facts about one subsystem) and `mixed_notes` (several
+topics) leave the split to the agent; compare `new`, the memories created, across
+builds. They score how many of the notes' facts were kept.

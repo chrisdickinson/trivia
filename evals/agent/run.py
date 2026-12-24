@@ -28,7 +28,32 @@ TASKS = {
 - cache eviction finding: replica cold start. A restarted replica serves from an empty cache for 10 minutes (CE-203).""",
  "bad_target": """Save this finding in the trivia memory store, tagged research/billing-export/findings and linked derived_from the investigation root 'billing export investigaton: root':
 - billing export finding: duplicate rows on resume. Resuming a failed export re-sent the last batch, duplicating up to 1,000 rows (BX-201).""",
+ "one_process": """Remember this in the trivia memory store. Our release process: cut a release branch from main, bump the version in both manifests, run the full test suite, tag the commit, and publish the binaries from CI. Releases need one approval. If the smoke test fails, delete the tag and start over rather than patching the branch (RL-301).""",
+ "one_debug": """Save what we learned to the trivia memory store. Webhook deliveries were going missing. We first suspected the queue, but its depth was normal. The signing step was reading the clock before the retry sleep, so any delivery retried after 5 minutes carried an expired signature and the receiver rejected it with a 401. The fix signs each attempt just before sending, and there is now a test that retries after 10 minutes (WH-302).""",
+ "one_decision": """Note this decision in the trivia memory store. We chose SQLite over Postgres for the desktop app's local cache. It needs no server process, it ships in the binary, and the cache has a single writer. We gave up concurrent writers and rich JSON indexing. We'd revisit it if the cache is ever shared between machines (DC-303).""",
+ "subsystem_notes": """I just read through our session service. Save what future sessions need to the trivia memory store.
+Sessions live in Redis, keyed by a random 32-byte token. The cookie is host-only and SameSite=Lax. A session expires after 14 idle days, and the expiry is pushed forward at most once an hour to limit writes. Changing a password deletes every session for that user through a secondary index set. Admin sessions are capped at 8 hours however active they are. If Redis is down, the service fails closed and everyone is signed out.""",
+ "mixed_notes": """Save the parts of these notes worth keeping to the trivia memory store.
+- The image resizer drops EXIF rotation, so portrait photos show sideways; it must read the orientation tag first.
+- Dana asked that API error messages always include a request id.
+- The load balancer closes idle connections at 60 seconds, so clients must keep their timeout under that.
+- The resizer also runs out of memory above 80 megapixels, and we now reject those uploads.
+- Lunch was good.""",
 }
+
+# Single-topic notes: one memory is enough.
+ONE = {"one_process", "one_debug", "one_decision"}
+# Notes where the split is the agent's call, with a string that marks each fact.
+OPEN = {"subsystem_notes": ["32-byte", "samesite", "14", "password", "admin", "closed"],
+        "mixed_notes": ["exif", "dana", "60", "80"]}
+
+def new_memories(build, db):
+    """Contents of the active memories the run added to its seed."""
+    con = sqlite3.connect(db)
+    con.execute("ATTACH ? AS seed", (os.path.join(WORK, f"seed-{build}.db"),))
+    out = [r[0] for r in con.execute("SELECT content FROM memories WHERE status = 'active' AND uuid NOT IN (SELECT uuid FROM seed.memories)")]
+    con.close()
+    return out
 
 def derived(db, root, markers):
     """For each marker: active memories whose mnemonic or content contains it, and how many link derived_from `root`."""
@@ -46,8 +71,16 @@ def trivia(build, db, *args):
     env = dict(os.environ, TRIVIA_DB=db, CLAUDE_PLUGIN_ROOT=os.path.dirname(db))
     return subprocess.run([os.path.join(BIN, "trivia-" + build), *args], env=env, capture_output=True, text=True).stdout
 
-def score(task, answer, db, errors):
+def score(build, task, answer, db, errors):
     a = answer.lower()
+    if task in ONE or task in OPEN:
+        new = new_memories(build, db)
+        note = f"new={len(new)} chars={sum(map(len, new))} failed_calls={errors}"
+        if task in ONE:
+            return 1 / len(new) if new else 0.0, note
+        text = " ".join(new).lower()
+        kept = sum(m in text for m in OPEN[task])
+        return kept / len(OPEN[task]), f"{note} facts_kept={kept}/{len(OPEN[task])}"
     if task == "link_root":
         st = derived(db, "billing export investigation: root", [f"BX-10{i}" for i in range(1, 6)])
         ok = sum(1 for n, l in st.values() if n == 1 and l == 1)
@@ -121,7 +154,7 @@ def run(build, task, rep):
                     result_chars += len(c if isinstance(c, str) else json.dumps(c))
         elif ev.get("type") == "result":
             answer, usage = ev.get("result") or "", ev
-    s, note = score(task, answer, db, errors)
+    s, note = score(build, task, answer, db, errors)
     rec = dict(build=build, task=task, rep=rep, score=s, note=note, calls=calls, n_calls=len(calls), errors=errors,
                result_chars=result_chars, cost=usage.get("total_cost_usd"), turns=usage.get("num_turns"),
                duration_s=(usage.get("duration_ms") or 0) / 1000, answer=answer)

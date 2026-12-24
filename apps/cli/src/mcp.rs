@@ -26,6 +26,12 @@ struct AppState {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MemorizeInput {
+    /// Memories to write, in order; a link may target one written earlier in the list
+    memories: Vec<NewMemory>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct NewMemory {
     /// Short identifier: a file path, concept name, or phrase
     mnemonic: String,
     /// The fact or context to remember
@@ -49,12 +55,6 @@ struct LinkSpec {
 
 fn derived_from() -> String {
     "derived_from".into()
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct MemorizeManyInput {
-    /// Memories to write, in order; a link may target one written earlier in the list
-    memories: Vec<MemorizeInput>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -197,7 +197,7 @@ struct LinkInput {
     remove: bool,
 }
 
-fn format_memorize_response(input: &MemorizeInput, result: &MemorizeResult) -> String {
+fn format_memorize_response(input: &NewMemory, result: &MemorizeResult) -> String {
     let mut output = if let Some(ref merged) = result.merged_with {
         format!("Memorized #{} and merged with: {merged}", result.id)
     } else {
@@ -410,7 +410,8 @@ fn format_got(got: &[Got]) -> String {
 
 /// Helper: look up a memory's tags by mnemonic. Returns None if not found.
 /// Memorize `inputs` and their links in one transaction.
-async fn memorize_all(app: &AppState, claims: &TokenClaims, inputs: &[MemorizeInput]) -> Result<String> {
+async fn memorize_all(app: &AppState, claims: &TokenClaims, inputs: &[NewMemory]) -> Result<String> {
+    anyhow::ensure!(!inputs.is_empty(), "`memories` is empty");
     let (acl, username) = acl_from_claims(claims, &app.acl);
     let user_tag = username.map(|name| format!("@{name}"));
     let mut ops = Vec::new();
@@ -540,29 +541,14 @@ pub async fn serve(store: MemoryStore, embedder: Embedder, config: TriviaConfig)
 fn build_router(state: Arc<AppState>) -> McpRouter {
     let s = state.clone();
     let memorize = ToolBuilder::new("memorize")
-        .description("Store a fact or context for later recall. Use a mnemonic (file path, concept, phrase) plus the content to remember. Good examples include \"project design\"; \"feedback on src/files/foo.rs\"; \"implementation of the Frobnicator Component\". You're looking to capture what the memory was about with the mnemonic rather than the content of the memory. Mnemonics that are very similar to existing ones may be auto-merged. The response will note nearby memories and warn about close collisions. Pass `links` to link the new memory in the same write; to save several at once, use `memorize_many`.")
+        .description("Store facts or context for later recall, all or nothing. Give each memory a mnemonic (file path, concept, phrase) plus the content to remember. Good examples include \"project design\"; \"feedback on src/files/foo.rs\"; \"implementation of the Frobnicator Component\". You're looking to capture what the memory was about with the mnemonic rather than the content of the memory. Mnemonics that are very similar to existing ones may be auto-merged. The response will note nearby memories and warn about close collisions. Pass `links` to link a memory in the same write.")
         .extractor_handler(
             s,
             |State(app): State<Arc<AppState>>,
              Extension(claims): Extension<TokenClaims>,
              Json(input): Json<MemorizeInput>| async move {
-                let out = memorize_all(&app, &claims, std::slice::from_ref(&input)).await
-                    .tool_context("memorize failed")?;
-                Ok(CallToolResult::text(out))
-            },
-        )
-        .build();
-
-    let s = state.clone();
-    let memorize_many = ToolBuilder::new("memorize_many")
-        .description("Memorize several facts in one call, each with its own tags and links, all or nothing. Use it to save the findings of a research pass together. Links may target memories written earlier in the same call.")
-        .extractor_handler(
-            s,
-            |State(app): State<Arc<AppState>>,
-             Extension(claims): Extension<TokenClaims>,
-             Json(input): Json<MemorizeManyInput>| async move {
                 let out = memorize_all(&app, &claims, &input.memories).await
-                    .tool_context("memorize_many failed")?;
+                    .tool_context("memorize failed")?;
                 Ok(CallToolResult::text(out))
             },
         )
@@ -1071,10 +1057,9 @@ fn build_router(state: Arc<AppState>) -> McpRouter {
 
     McpRouter::new()
         .server_info("trivia", "0.1.0")
-        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\n`recall` is a ranked search capped at 10 results. To enumerate a tag, use `list` (headlines, paginated); to read memories you already know, use `get` with their short ids (`#a1b2c3`, shown by list and recall). Any tool that takes a mnemonic also accepts a short id.\n\nWhen a memory is wrong or replaced, retire it with `edit` (`retire: {superseded_by: …}`); recall then hides it and points to its replacement. Use `edit` to rename mnemonics that collide in recall, or to replace or append to content. Use `merge` when two memories cover the same topic. Use `link` to create (or remove) explicit relationships between distinct memories; when the links are known at write time, pass them to `memorize` instead, and save several memories at once with `memorize_many`. A memory made the root of a tag (`edit` with `root_of`) gets a `derived_from` link from every memory with that tag.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
+        .instructions("Semantic memory store. Memories are keyed by a short mnemonic (a concept name, file path, or phrase) and hold longer-form content. The mnemonic is what gets embedded for vector search; content is searched via full-text keyword match.\n\nTypical workflow: `recall` before starting work to load relevant context, `memorize` to save new facts, `rate` results after using them so ranking improves over time. Very similar mnemonics are auto-merged on memorize (distance < 0.15) and auto-linked (distance < 0.30).\n\n`recall` is a ranked search capped at 10 results. To enumerate a tag, use `list` (headlines, paginated); to read memories you already know, use `get` with their short ids (`#a1b2c3`, shown by list and recall). Any tool that takes a mnemonic also accepts a short id.\n\nWhen a memory is wrong or replaced, retire it with `edit` (`retire: {superseded_by: …}`); recall then hides it and points to its replacement. Use `edit` to rename mnemonics that collide in recall, or to replace or append to content. Use `merge` when two memories cover the same topic. Use `link` to create (or remove) explicit relationships between distinct memories; when the links are known at write time, pass them to `memorize` instead. A memory made the root of a tag (`edit` with `root_of`) gets a `derived_from` link from every memory with that tag.\n\nMemories can have multiple mnemonic aliases via `edit`'s `add_mnemonics`/`remove_mnemonics` parameters. Each alias gets its own embedding vector, increasing recall surface area when different phrasings are used.")
         .with_state(default_claims)
         .tool(memorize)
-        .tool(memorize_many)
         .tool(recall)
         .tool(list)
         .tool(get)
