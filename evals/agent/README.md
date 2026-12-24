@@ -31,5 +31,18 @@ real root.
 `one_process`, `one_debug` and `one_decision` each save a single-topic note and
 score 1/n for n memories created, so splitting one topic lowers the score.
 `subsystem_notes` (many facts about one subsystem) and `mixed_notes` (several
-topics) leave the split to the agent; compare `new`, the memories created, across
-builds. They score how many of the notes' facts were kept.
+topics) leave the split to the agent and score the share of facts kept.
+
+For these five tasks each run also reports, and the closing summary averages:
+
+- `new`, `chars`: memories created and their total size
+- `kept`: share of the note's facts stored
+- `recall1`, `recall3`: share of facts returned first, or in the top 3, for a
+  question about them
+- `recall_chars`: characters those top-3 results cost per question
+- `tagged`, `linked`: share of new memories with a tag, or any link
+- `noise`: whether an irrelevant line in the note was saved
+
+`EVAL_BUILDS=a,b,c` compares other or more builds, each with a `trivia-<build>`
+binary and a `seed-<build>.db`; the last one answers the scoring recalls.
+`run.py --rescore` recomputes these metrics for the runs already in `EVAL_WORK`.
