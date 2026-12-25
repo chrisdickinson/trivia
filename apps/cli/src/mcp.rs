@@ -26,7 +26,7 @@ struct AppState {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MemorizeInput {
-    /// Memories to write, in order; a link may target one written earlier in the list
+    /// Usually one. Add another only for a separate topic, not for details of the same one. Written in order; a link may target one written earlier in the list
     memories: Vec<NewMemory>,
 }
 

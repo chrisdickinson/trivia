@@ -219,7 +219,8 @@ if __name__ == "__main__":
                 recs.append({**rec, "n_errors": len(rec["errors"]), "quality": quality(rec["build"], rec["task"], db)})
         summarize(recs)
         sys.exit()
-    jobs = [(b, t, r) for t in args or TASKS for b in BUILDS for r in range(REPS)]
+    # Builds alternate so that drift during the sweep hits them equally.
+    jobs = [(b, t, r) for r in range(REPS) for t in args or TASKS for b in BUILDS]
     with ThreadPoolExecutor(int(os.environ.get("EVAL_JOBS", "6"))) as ex:
         recs = list(ex.map(lambda j: run(*j), jobs))
     json.dump(recs, open(os.path.join(WORK, f"results-{MODEL}.json"), "w"), indent=1)
