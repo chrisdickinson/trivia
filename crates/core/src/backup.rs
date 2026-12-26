@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use jiff::{Timestamp, civil::DateTime};
 use rusqlite::{
-    Connection, MAIN_DB, OptionalExtension, TransactionBehavior, backup::NO_PROGRESS, params,
+    Connection, MAIN_DB, OptionalExtension, Transaction, TransactionBehavior, backup::NO_PROGRESS,
+    params,
 };
 
 const KEEP: usize = 5;
@@ -32,11 +33,31 @@ pub(crate) fn backup_on_version_change(
     }
     let has_tables: bool =
         tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| r.get(0))?;
-    if has_tables {
-        let path = write_backup(db_path, previous.as_deref())
-            .with_context(|| format!("backing up {} before upgrading it", db_path.display()))?;
-        eprintln!("trivia: version changed to {version}; backed up database to {}", path.display());
+    let backup = has_tables
+        .then(|| write_backup(db_path, previous.as_deref()))
+        .transpose()
+        .with_context(|| format!("backing up {} before upgrading it", db_path.display()))?;
+
+    // Until `version` is recorded, every open retries the backup. Dropping the
+    // copy on failure and pruning only on success keeps retries from
+    // displacing older backups.
+    if let Err(e) = record_version(tx, version) {
+        if let Some(path) = backup {
+            let _ = fs::remove_file(path);
+        }
+        return Err(e.context(format!("recording trivia version in {}", db_path.display())));
     }
+    if let Some(path) = backup {
+        eprintln!("trivia: version changed to {version}; backed up database to {}", path.display());
+        let dir = backup_dir(db_path);
+        if let Err(e) = prune(&dir) {
+            eprintln!("trivia: could not prune {}: {e}", dir.display());
+        }
+    }
+    Ok(())
+}
+
+fn record_version(tx: Transaction<'_>, version: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
@@ -92,9 +113,6 @@ fn write_backup(db_path: &Path, previous: Option<&str>) -> Result<PathBuf> {
     let label = previous.map_or_else(|| "unversioned".to_owned(), |v| format!("v{v}"));
     let path = dir.join(format!("{}-{label}.db", Timestamp::now().strftime(TIME_FORMAT)));
     fs::rename(&partial, &path)?;
-    if let Err(e) = prune(&dir) {
-        eprintln!("trivia: could not prune {}: {e}", dir.display());
-    }
     Ok(path)
 }
 
@@ -256,6 +274,40 @@ mod tests {
 
         assert!(MemoryStore::new(&db).is_err());
         assert_eq!(fs::read(&db)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn test_retries_after_failed_migration_make_one_backup() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("trivia.db");
+        Connection::open(&db)?.execute_batch("CREATE TABLE memories (id INTEGER PRIMARY KEY);")?;
+        for _ in 0..KEEP + 1 {
+            assert!(MemoryStore::new(&db).is_err());
+        }
+        assert_eq!(backups(&db).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_retries_after_failed_version_write_keep_older_backups() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("trivia.db");
+        MemoryStore::new(&db)?;
+        fs::create_dir(backup_dir(&db))?;
+        for day in 1..=KEEP {
+            fs::write(backup_dir(&db).join(format!("2026010{day}T000000Z-v0.{day}.0.db")), "")?;
+        }
+        let before = backups(&db);
+        let mut conn = Connection::open(&db)?;
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON store_meta
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        for _ in 0..KEEP + 1 {
+            assert!(backup_on_version_change(&mut conn, &db, "99.0.0").is_err());
+        }
+        assert_eq!(backups(&db), before);
         Ok(())
     }
 
