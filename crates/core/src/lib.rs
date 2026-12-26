@@ -1,4 +1,5 @@
 pub mod auth_store;
+mod backup;
 pub mod changeset;
 pub mod config;
 pub mod embedder;

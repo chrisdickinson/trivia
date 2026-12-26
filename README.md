@@ -95,6 +95,8 @@ tags = ["my-project"]
 # database = "/path/to/trivia.db"
 ```
 
+The first time a different version of trivia opens the database, it copies the file to `<database>.backups/<UTC time>-v<previous version>.db` before migrating or writing. The five newest copies are kept. If the copy fails, trivia exits without touching the database. To restore one, stop every trivia process, delete `<database>-wal` and `<database>-shm` if present, and copy the backup over the database.
+
 Config discovery walks up from CWD (or `CLAUDE_PLUGIN_ROOT`) to find the nearest `trivia.toml`. CLI flags are additive with config tags.
 
 ## Session ingest (bivious)
