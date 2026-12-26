@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Once;
 use zerocopy::IntoBytes;
 
+use crate::backup::backup_on_version_change;
 use crate::changeset::{Op, Outcome, assign_sid, resolve};
 
 static VEC_INIT: Once = Once::new();
@@ -124,9 +125,10 @@ impl MemoryStore {
                 .with_context(|| format!("creating db directory: {}", parent.display()))?;
         }
 
-        let conn = Connection::open(db_path)
+        let mut conn = Connection::open(db_path)
             .with_context(|| format!("opening database: {}", db_path.display()))?;
         open_connection(&conn)?;
+        backup_on_version_change(&mut conn, db_path, env!("CARGO_PKG_VERSION"))?;
         let store = Self {
             conn,
             scoring: ScoringConfig::default(),
