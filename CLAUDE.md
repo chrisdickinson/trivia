@@ -36,6 +36,7 @@ cargo test -p trivia-core -- test_name
 - **`store.rs`** — `MemoryStore` wrapping a single `rusqlite::Connection`. SQLite schema: `memories` table, `memory_vectors` (sqlite-vec, float[384] KNN via L2), `memory_links` (typed edges), `memory_fts` (FTS5 with porter stemmer, synced via triggers). Additive migration — no version table, `ADD COLUMN IF NOT EXISTS` pattern.
 - **`embedder.rs`** — `Embedder` wrapping `fastembed::TextEmbedding` (AllMiniLM-L6-V2, 384 dims). Embeds the **mnemonic**, not the content.
 - **`config.rs`** — `TriviaConfig` from `trivia.toml`, discovered by walking up from `CLAUDE_PLUGIN_ROOT` or CWD.
+- **`flags.rs`** — boolean feature flags, declared in `FLAGS` and read as `config.flags.enabled(&FLAG)`. Precedence: `--flag` > `TRIVIA_FLAG_<NAME>` > `[flags]` in `~/.config/trivia/config.toml` (`UserConfig`) > default.
 - **`export.rs`** — Markdown + YAML frontmatter export/import. Two-pass import (memories first, then links by UUID).
 
 ### `apps/cli` (trivia-cli → binary `trivia`)

@@ -4,13 +4,20 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use trivia_core::{Embedder, ImportOptions, ListOptions, MemoryStore, Op, Status, TriviaConfig};
+use trivia_core::flags::FLAGS;
+use trivia_core::{
+    Embedder, FlagArg, Flags, ImportOptions, ListOptions, MemoryStore, Op, Status, TriviaConfig, UserConfig,
+};
 
 use trivia_cli::{acl, mcp, www};
 
 #[derive(Parser)]
 #[command(name = "trivia", about = "Semantic memory store")]
 struct Cli {
+    /// Turn a feature flag on, or off with `NAME=false`; overrides
+    /// `TRIVIA_FLAG_<NAME>` and the user config file
+    #[arg(long = "flag", value_name = "NAME[=BOOL]")]
+    flags: Vec<FlagArg>,
     #[command(subcommand)]
     command: Command,
 }
@@ -162,6 +169,8 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List feature flags with their values and where each was set
+    Flags,
     /// Start MCP server (stdin/stdout JSON-RPC)
     Mcp,
     /// Start web UI server
@@ -321,6 +330,40 @@ fn load_config() -> TriviaConfig {
         .unwrap_or_default()
 }
 
+/// Returns `trivia/config.toml` in `$XDG_CONFIG_HOME` or `~/.config`, or in
+/// `%APPDATA%` on Windows.
+fn user_config_path() -> Option<PathBuf> {
+    // `dirs::config_dir` is `~/Library/Application Support` on macOS.
+    let dir = if cfg!(windows) {
+        dirs::config_dir()
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+    };
+    dir.map(|d| d.join("trivia").join("config.toml"))
+}
+
+fn load_flags(cli: &[FlagArg]) -> Result<Flags> {
+    let user = user_config_path().map_or_else(|| Ok(UserConfig::default()), |p| UserConfig::load(&p))?;
+    let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    let flags = Flags::resolve(FLAGS, cli, env, &user.flags)?;
+    for name in &flags.unknown {
+        eprintln!("warning: ignoring unknown flag `{name}`");
+    }
+    Ok(flags)
+}
+
+fn print_flags(flags: &Flags) {
+    if flags.resolved.is_empty() {
+        println!("No flags defined.");
+    }
+    for r in &flags.resolved {
+        println!("{} = {} ({})\n   {}", r.flag.name, r.enabled, r.source, r.flag.description);
+    }
+}
+
 /// `trivia ingest`, kept apart from `main` so a debounced wait loads no model
 /// and opens no database until it ingests.
 fn ingest(command: Command, config: &TriviaConfig) -> Result<()> {
@@ -373,10 +416,11 @@ fn ingest(command: Command, config: &TriviaConfig) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let config = load_config();
+    let mut config = load_config();
 
     // Auto-detect: if stdin is not a TTY and no args, run MCP server
     if !io::stdin().is_terminal() && std::env::args().count() == 1 {
+        config.flags = load_flags(&[])?;
         let mut store = MemoryStore::new(&db_path(&config))?;
         if !config.recall.tags.is_empty() {
             store.set_boost_tags(config.recall.tags.clone());
@@ -387,8 +431,14 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    if let Command::Ingest { .. } = cli.command {
-        return ingest(cli.command, &config);
+    config.flags = load_flags(&cli.flags)?;
+    match cli.command {
+        Command::Ingest { .. } => return ingest(cli.command, &config),
+        Command::Flags => {
+            print_flags(&config.flags);
+            return Ok(());
+        }
+        _ => {}
     }
     let mut store = MemoryStore::new(&db_path(&config))?;
     if !config.recall.tags.is_empty() {
@@ -422,7 +472,7 @@ fn main() -> Result<()> {
             store.apply(&ops)?;
             eprintln!("Memorized: {mnemonic}");
         }
-        Command::Ingest { .. } => unreachable!("handled before the embedder loads"),
+        Command::Ingest { .. } | Command::Flags => unreachable!("handled before the embedder loads"),
         Command::Recall {
             query,
             limit,

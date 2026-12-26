@@ -97,6 +97,22 @@ tags = ["my-project"]
 
 Config discovery walks up from CWD (or `CLAUDE_PLUGIN_ROOT`) to find the nearest `trivia.toml`. CLI flags are additive with config tags.
 
+## Feature flags
+
+Flags are booleans, each resolved from the first of these that sets it:
+
+1. `--flag` before the subcommand: `trivia --flag new-ranker recall ...`, or `--flag new-ranker=false`
+2. `TRIVIA_FLAG_<NAME>`, upper case with `_` for `-`: `TRIVIA_FLAG_NEW_RANKER=true` (`true`, `false`, `1` or `0`)
+3. The user config file, `~/.config/trivia/config.toml` (`$XDG_CONFIG_HOME` is honored; `%APPDATA%\trivia\config.toml` on Windows):
+
+   ```toml
+   [flags]
+   new-ranker = true
+   ```
+4. The flag's default
+
+`trivia flags` lists the known flags, their values and which layer set each. An unknown name is an error for `--flag` and a warning elsewhere. `new-ranker` is only an example. Flags are declared in `crates/core/src/flags.rs`. Project `trivia.toml` files cannot set them.
+
 ## Session ingest (bivious)
 
 The `bivious` plugin adds a `Stop` hook that runs `trivia ingest` after each turn, detached, to save durable facts from the session:
@@ -132,6 +148,7 @@ SQLite with [sqlite-vec](https://github.com/asg017/sqlite-vec) for vector search
 ## Environment Variables
 
 - `TRIVIA_DB` — database path (overrides config and default)
+- `TRIVIA_FLAG_<NAME>` — sets a [feature flag](#feature-flags)
 - `CLAUDE_PLUGIN_ROOT` — plugin root for config discovery
 - `BIVIOUS_DEBOUNCE` — how long a session must go without a `Stop` before the bivious hook ingests it (default `10m`)
 - `BIVIOUS_ACTIVE` — set in the extraction command's environment; the bivious `Stop` hook does nothing when it is set
