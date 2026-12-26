@@ -1,6 +1,10 @@
-use anyhow::Result;
-use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use crate::flags::Flags;
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct TriviaConfig {
@@ -13,6 +17,29 @@ pub struct TriviaConfig {
     pub database: Option<String>,
     /// External URL for OAuth redirect URIs (e.g. "https://trivia.example.com")
     pub external_url: Option<String>,
+    /// Resolved from the command line, environment and [`UserConfig`], never
+    /// from `trivia.toml`.
+    #[serde(skip)]
+    pub flags: Flags,
+}
+
+/// The per-user config file, `~/.config/trivia/config.toml`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub flags: BTreeMap<String, bool>,
+}
+
+impl UserConfig {
+    /// Loads `path`. Returns the default if the file doesn't exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        };
+        toml::from_str(&contents).with_context(|| path.display().to_string())
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -132,6 +159,21 @@ tags = ["project-x", "backend"]
 
         let config = TriviaConfig::load(&toml_path)?;
         assert_eq!(config.database.as_deref(), Some("/tmp/my.db"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_user_config_reads_flags() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("config.toml");
+        assert!(UserConfig::load(&path)?.flags.is_empty());
+
+        fs::write(&path, "[flags]\nnew-ranker = true\n")?;
+        assert_eq!(UserConfig::load(&path)?.flags, BTreeMap::from([("new-ranker".to_owned(), true)]));
+
+        fs::write(&path, "[flags]\nnew-ranker = \"yes\"\n")?;
+        let err = UserConfig::load(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("config.toml"));
         Ok(())
     }
 }
