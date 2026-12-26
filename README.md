@@ -65,7 +65,7 @@ trivia mcp
 
 | Tool | Description |
 |------|-------------|
-| `memorize` | Store a fact with mnemonic, content, and optional tags |
+| `memorize` | Store one or more facts, each with a mnemonic, content, and optional tags and links |
 | `recall` | Search by semantic similarity |
 | `rate` | Provide useful/not-useful feedback |
 | `link` | Create typed connections between memories |

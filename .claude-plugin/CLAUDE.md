@@ -12,7 +12,7 @@ Trivia gives you persistent memory across sessions. Use it to remember project c
 
 ### memorize
 
-Store a fact. The **mnemonic** is a short identifier (file path, concept, phrase) — think of it as the title. The **content** is the detail.
+Store one or more facts, as a list of `memories`. The **mnemonic** is a short identifier (file path, concept, phrase) — think of it as the title. The **content** is the detail.
 
 Good mnemonics describe *what the memory is about*:
 - `"project architecture"` — how the code is organized

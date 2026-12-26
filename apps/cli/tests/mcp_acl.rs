@@ -169,7 +169,7 @@ async fn open_acl_memorize_and_recall() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "integration test", "content": "this is a test memory", "tags": ["test"]}),
+        json!({"memories": [{"mnemonic": "integration test", "content": "this is a test memory", "tags": ["test"]}]}),
     )
     .await;
     assert!(!is_error(&resp), "memorize should succeed: {resp}");
@@ -184,17 +184,17 @@ async fn open_acl_memorize_and_recall() {
 }
 
 #[tokio::test]
-async fn memorize_many_links_and_tag_roots() {
+async fn memorize_links_and_tag_roots() {
     let (app, store) = test_app(Acl::open());
     let sid = init(&app).await;
 
     let root = "investigation of the billing outage";
-    let resp = call_tool(&app, &sid, "memorize", json!({"mnemonic": root, "content": "root", "tags": ["inv/billing"]})).await;
+    let resp = call_tool(&app, &sid, "memorize", json!({"memories": [{"mnemonic": root, "content": "root", "tags": ["inv/billing"]}]})).await;
     assert!(!is_error(&resp), "{resp}");
     let resp = call_tool(&app, &sid, "edit", json!({"mnemonic": root, "root_of": "inv/billing"})).await;
     assert!(result_text(&resp).contains("Root of tag: inv/billing"), "{resp}");
 
-    let resp = call_tool(&app, &sid, "memorize_many", json!({"memories": [
+    let resp = call_tool(&app, &sid, "memorize", json!({"memories": [
         {"mnemonic": "kafka consumer lag metrics", "content": "lag spiked", "tags": ["inv/billing"]},
         {"mnemonic": "postgres vacuum schedule", "content": "nightly", "links": [{"target": "kafka consumer lag metrics"}]},
     ]})).await;
@@ -203,11 +203,14 @@ async fn memorize_many_links_and_tag_roots() {
     assert!(text.contains(&format!("Linked derived_from: {root} (tag root)")), "{text}");
     assert!(text.contains("Linked derived_from: kafka consumer lag metrics"), "{text}");
 
-    let resp = call_tool(&app, &sid, "memorize_many", json!({"memories": [
+    let resp = call_tool(&app, &sid, "memorize", json!({"memories": [
         {"mnemonic": "redis eviction policy", "content": "allkeys-lru", "links": [{"target": "no such memory"}]},
     ]})).await;
     assert!(is_error(&resp), "{resp}");
     assert!(store.lock().await.get_memory_by_mnemonic("redis eviction policy").unwrap().is_none());
+
+    let resp = call_tool(&app, &sid, "memorize", json!({"memories": []})).await;
+    assert!(is_error(&resp), "{resp}");
 }
 
 #[tokio::test]
@@ -240,7 +243,7 @@ async fn read_only_share_denies_memorize() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "new fact", "content": "should be denied", "tags": ["test"]}),
+        json!({"memories": [{"mnemonic": "new fact", "content": "should be denied", "tags": ["test"]}]}),
     )
     .await;
     assert!(
@@ -286,7 +289,7 @@ async fn mixed_share_memorize_with_update_tag() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "new project note", "content": "important", "tags": ["project"]}),
+        json!({"memories": [{"mnemonic": "new project note", "content": "important", "tags": ["project"]}]}),
     )
     .await;
     assert!(
@@ -304,7 +307,7 @@ async fn mixed_share_memorize_without_update_tag_denied() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "general note", "content": "should fail", "tags": ["general"]}),
+        json!({"memories": [{"mnemonic": "general note", "content": "should fail", "tags": ["general"]}]}),
     )
     .await;
     assert!(
@@ -340,7 +343,7 @@ async fn shared_mode_suppresses_merge_info() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "merge candidate alpha", "content": "first version", "tags": ["test"]}),
+        json!({"memories": [{"mnemonic": "merge candidate alpha", "content": "first version", "tags": ["test"]}]}),
     )
     .await;
     assert!(!is_error(&resp));
@@ -355,7 +358,7 @@ async fn shared_mode_suppresses_merge_info() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "merge candidate alpha v2", "content": "second version", "tags": ["test"]}),
+        json!({"memories": [{"mnemonic": "merge candidate alpha v2", "content": "second version", "tags": ["test"]}]}),
     )
     .await;
     assert!(!is_error(&resp));
@@ -386,7 +389,7 @@ async fn closed_acl_denies_everything() {
         &app,
         &sid,
         "memorize",
-        json!({"mnemonic": "denied", "content": "nope", "tags": ["anything"]}),
+        json!({"memories": [{"mnemonic": "denied", "content": "nope", "tags": ["anything"]}]}),
     )
     .await;
     assert!(
@@ -505,7 +508,7 @@ async fn memorize_warns_about_near_duplicate_tags() {
     let (app, store) = test_app(Acl::open());
     seed(&store).await;
     let sid = init(&app).await;
-    let args = json!({"mnemonic": "typo note", "content": "x", "tags": ["projct"]});
+    let args = json!({"memories": [{"mnemonic": "typo note", "content": "x", "tags": ["projct"]}]});
 
     let resp = call_tool(&app, &sid, "memorize", args.clone()).await;
     let text = result_text(&resp);
